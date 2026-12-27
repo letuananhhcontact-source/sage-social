@@ -1,0 +1,32 @@
+appId: com.sagesocial.desktop
+productName: Sage Social
+directories:
+  buildResources: build
+  output: dist
+files:
+  - out/**/*
+  - package.json
+  - build/icon.png
+  - native/bin/*.node
+asarUnpack:
+  - "native/bin/*.node"
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  artifactName: "Sage-Social-Setup-${version}-${arch}.exe"
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Sage Social
+  uninstallDisplayName: Sage Social
+portable:
+  artifactName: "Sage-Social-Portable-${version}-${arch}.exe"

@@ -1,0 +1,37 @@
+{
+  "name": "sage-social",
+  "version": "1.0.0",
+  "description": "Multi-account Liquid Glass desktop workspace for Zalo, Facebook, Instagram, LinkedIn, and Telegram with isolated sessions, flexible C:/D: storage selection, and optional Network Drive Vault.",
+  "main": "./out/main/index.js",
+  "author": "Sage Social",
+  "license": "MIT",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build:rust": "node scripts/build-rust.cjs",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "dist:win": "npm run build && electron-builder --win",
+    "dist:portable": "npm run build && electron-builder --win portable"
+  },
+  "dependencies": {
+    "lucide-react": "^0.511.0",
+    "motion": "^12.12.1",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.21",
+    "@types/react": "^19.1.6",
+    "@types/react-dom": "^19.1.5",
+    "@vitejs/plugin-react": "^4.5.2",
+    "electron": "^35.6.0",
+    "electron-builder": "^26.0.12",
+    "electron-vite": "^3.1.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.2.2"
+  }
+}

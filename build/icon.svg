@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <clipPath id="sageFlipTile">
+      <rect x="4" y="4" width="120" height="120" rx="28" />
+    </clipPath>
+  </defs>
+  <g clip-path="url(#sageFlipTile)">
+    <rect x="4" y="4" width="120" height="120" fill="#DBEAFE" />
+    <circle cx="101" cy="25" r="7" fill="#172554" />
+    <path d="M 4 4 H 68 L 124 60 V 124 H 4 Z" fill="#1D4ED8" />
+    <path d="M 68 4 V 42 C 68 52 76 60 86 60 H 124 L 68 4 Z" fill="#3B82F6" />
+    <rect x="24" y="62" width="9" height="16" rx="4.5" fill="#FFFFFF" />
+    <rect x="50" y="62" width="9" height="16" rx="4.5" fill="#FFFFFF" />
+    <path d="M 24 93 C 33 105 50 105 59 93" stroke="#FFFFFF" stroke-width="7.5" stroke-linecap="round" />
+  </g>
+</svg>

@@ -1,0 +1,12 @@
+node_modules/
+out/
+dist/
+.vite/
+*.log
+.DS_Store
+Thumbs.db
+coverage/
+.env
+.env.*
+runtime-data/
+native/sage-native/target/
