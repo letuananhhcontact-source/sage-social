@@ -1,4 +1,4 @@
-import { PLATFORMS, SHARED_OAUTH_HOST_SUFFIXES } from '@shared/platforms';
+import { PLATFORMS, SHARED_OAUTH_HOST_SUFFIXES, siteOf } from '@shared/platforms';
 import type { AccountFingerprint, PlatformId } from '@shared/types';
 
 export type PopupNavigationDecision = 'in-app-popup' | 'external' | 'deny';
@@ -12,7 +12,9 @@ const LINK_SHIM_HOSTS = new Set<string>([
   'l.facebook.com',
   'lm.facebook.com',
   'l.messenger.com',
-  'l.instagram.com'
+  'l.instagram.com',
+  'l.threads.com',
+  'l.threads.net'
 ]);
 
 const SAFE_EXTERNAL_PROTOCOLS = new Set<string>(['http:', 'https:', 'mailto:', 'tel:']);
@@ -128,7 +130,7 @@ export function isCallPopupUrl(url: string): boolean {
 
 /**
  * Unwraps Meta link-shim redirector URLs (`l.facebook.com`, `lm.facebook.com`,
- * `l.messenger.com`, `l.instagram.com`) so external destinations open cleanly in
+ * `l.messenger.com`, `l.instagram.com`, `l.threads.com`) so external destinations open cleanly in
  * the system browser instead of getting trapped in a chromeless session popup.
  */
 export function unwrapLinkShimUrl(rawUrl: string): {
@@ -169,7 +171,8 @@ export function unwrapLinkShimUrl(rawUrl: string): {
 export function resolvePopupNavigation(
   platform: PlatformId,
   targetUrl: string,
-  openExternalInBrowser = true
+  openExternalInBrowser = true,
+  ownSiteUrl?: string
 ): PopupNavigationResult {
   if (!targetUrl) return { decision: 'deny', resolvedUrl: '' };
   const trimmed = targetUrl.trim();
@@ -208,7 +211,10 @@ export function resolvePopupNavigation(
     };
   }
 
-  const platformSuffixes = PLATFORMS[platform].allowedPopupHostSuffixes;
+  const ownSite = ownSiteUrl ? siteOf(ownSiteUrl) : '';
+  const platformSuffixes = ownSite
+    ? [...PLATFORMS[platform].allowedPopupHostSuffixes, ownSite]
+    : PLATFORMS[platform].allowedPopupHostSuffixes;
 
   if (
     matchesAnySuffix(host, platformSuffixes) ||

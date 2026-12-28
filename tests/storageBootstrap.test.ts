@@ -115,4 +115,42 @@ describe('Storage Bootstrap & Local Drive Relocation', () => {
       fs.access(path.join(newData, 'profiles-runtime', 'zalo_01', 'GPUCache'))
     ).rejects.toThrow();
   });
+
+  it('finishes a move with the files that were locked or changed while the app was closing', async () => {
+    const oldData = path.join(tmpDir, 'old');
+    const newData = path.join(tmpDir, 'new');
+    const oldProfile = path.join(oldData, 'profiles-runtime', 'fb_01');
+    const newProfile = path.join(newData, 'profiles-runtime', 'fb_01');
+    await fs.mkdir(path.join(oldProfile, 'Network'), { recursive: true });
+    await fs.mkdir(path.join(oldProfile, 'IndexedDB'), { recursive: true });
+    await fs.mkdir(path.join(oldData, 'media', 'facebook'), { recursive: true });
+    await fs.writeFile(path.join(oldProfile, 'IndexedDB', '000001.log'), 'early', 'utf8');
+    await fs.writeFile(path.join(oldData, 'media', 'facebook', 'a.jpg'), 'picture', 'utf8');
+
+    const vault = new NetworkVaultService({
+      localRuntimeRoot: path.join(oldData, 'profiles-runtime'),
+      localDownloadFallbackRoot: path.join(oldData, 'downloads'),
+      networkRoot: ''
+    });
+    expect(await vault.measureLocalData(oldData)).toBe('early'.length + 'picture'.length);
+    await vault.migrateLocalStorageData(oldData, newData);
+    expect(await fs.readFile(path.join(newData, 'media', 'facebook', 'a.jpg'), 'utf8')).toBe('picture');
+
+    // What the closing app still does: writes the cookies, and swaps one database file for another.
+    await fs.writeFile(path.join(oldProfile, 'Network', 'Cookies'), 'login', 'utf8');
+    await fs.rm(path.join(oldProfile, 'IndexedDB', '000001.log'));
+    await fs.writeFile(path.join(oldProfile, 'IndexedDB', '000002.log'), 'late', 'utf8');
+
+    await vault.finishLocalMove(oldData, newData);
+    expect(await fs.readFile(path.join(newProfile, 'Network', 'Cookies'), 'utf8')).toBe('login');
+    expect(await fs.readdir(path.join(newProfile, 'IndexedDB'))).toEqual(['000002.log']);
+  });
+
+  it('remembers where the data was moved from until the move is finished', async () => {
+    const file = path.join(tmpDir, 'boot', 'storage-bootstrap.json');
+    await writeStorageBootstrap(file, path.join(tmpDir, 'new'), path.join(tmpDir, 'old'));
+    expect(readStorageBootstrapSync(file)?.finishMoveFrom).toBe(path.join(tmpDir, 'old'));
+    await writeStorageBootstrap(file, path.join(tmpDir, 'new'));
+    expect(readStorageBootstrapSync(file)?.finishMoveFrom).toBeUndefined();
+  });
 });

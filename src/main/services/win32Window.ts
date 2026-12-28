@@ -100,6 +100,25 @@ export function computeEmbeddedChildFrame(
   };
 }
 
+/**
+ * Where an embedded window goes inside the stage. Zalo's login window keeps its own small size
+ * whatever it is asked for, so it is centred instead of left in the top-left corner.
+ */
+export function placeInStage(
+  stage: { x: number; y: number; width: number; height: number },
+  fixedSize: { width: number; height: number } | null
+): { x: number; y: number; width: number; height: number } {
+  if (!fixedSize) return { ...stage };
+  const width = Math.min(fixedSize.width, stage.width);
+  const height = Math.min(fixedSize.height, stage.height);
+  return {
+    x: stage.x + Math.round((stage.width - width) / 2),
+    y: stage.y + Math.round((stage.height - height) / 2),
+    width,
+    height
+  };
+}
+
 export function getWindowVisibleRect(hwnd: number): Win32Rect | null {
   const native = getRustNative();
   const h = Number(hwnd);

@@ -21,6 +21,9 @@ export function parseUnreadCountFromTitle(platform: PlatformId, title: string): 
     return clampCount(Number.parseInt(leadingBrackets[1], 10));
   }
 
+  // An arbitrary site may put any number in its title, so only the forms above count there.
+  if (platform === 'web') return 0;
+
   // Trailing parenthesized count, e.g. "Zalo (7)", "Telegram (14)"
   // Restrict to 1..99 so document/report titles with years like "Q4 Report (2025)" are not misread as unread counts.
   const trailingParens = trimmed.match(/\(\s*(\d+)\+?\s*\)\s*$/);

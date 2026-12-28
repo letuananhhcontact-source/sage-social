@@ -86,4 +86,76 @@ describe('AppStore', () => {
     expect(freshStore.getAccounts()).toHaveLength(1);
     expect(freshStore.getAccounts()[0].name).toBe('Telegram Work');
   });
+
+  it('opens the accounts of an earlier Prism Social folder, still on its Network Drive', async () => {
+    const legacyPath = path.join(tmpDir, 'prism-social-config.json');
+    const donor = new AppStore(path.join(tmpDir, 'donor'), '134.0.6998.179');
+    await donor.load();
+    const account = await donor.createAccount({
+      platform: 'zalo',
+      name: 'Zalo Cũ',
+      variantId: 'zalo-native'
+    });
+    const legacy = JSON.stringify({
+      accounts: [account],
+      settings: { theme: 'light', networkVaultPath: 'Z:\\PrismSocialVault', autoSyncIntervalMinutes: 5 }
+    });
+    await fs.writeFile(legacyPath, legacy, 'utf8');
+
+    const store = new AppStore(tmpDir, '134.0.6998.179');
+    await store.load();
+    expect(store.getAccounts().map((a) => [a.id, a.name])).toEqual([[account.id, 'Zalo Cũ']]);
+    expect(store.getSettings()).toMatchObject({
+      theme: 'light',
+      networkVaultEnabled: true,
+      networkVaultPath: 'Z:\\PrismSocialVault'
+    });
+    expect(await fs.readFile(legacyPath, 'utf8')).toBe(legacy);
+  });
+
+  it('moves the first WhatsApp account from the website to the app, once', async () => {
+    const account = (id: string, variantId: string): object => ({ id, platform: 'whatsapp', name: id, variantId });
+    const write = (schemaVersion: number): Promise<void> =>
+      fs.writeFile(
+        path.join(tmpDir, CONFIG_FILE_NAME),
+        JSON.stringify({ schemaVersion, accounts: [account('a', 'wa-web'), account('b', 'wa-web')] })
+      );
+    const variants = (store: AppStore): string[] => store.getAccounts().map((a) => a.variantId);
+
+    await write(2);
+    const store = new AppStore(tmpDir, '134.0.6998.179');
+    await store.load();
+    expect((await store.moveWhatsAppToApp(true))?.id).toBe('a');
+    expect(variants(store)).toEqual(['wa-app', 'wa-web']);
+
+    // Going back to the website afterwards is the user's choice, and stays.
+    await store.updateAccount({ id: 'a', variantId: 'wa-web' });
+    const reopened = new AppStore(tmpDir, '134.0.6998.179');
+    await reopened.load();
+    expect(await reopened.moveWhatsAppToApp(true)).toBeNull();
+    expect(variants(reopened)).toEqual(['wa-web', 'wa-web']);
+
+    await write(2);
+    const withoutApp = new AppStore(tmpDir, '134.0.6998.179');
+    await withoutApp.load();
+    expect(await withoutApp.moveWhatsAppToApp(false)).toBeNull();
+    expect(variants(withoutApp)).toEqual(['wa-web', 'wa-web']);
+  });
+
+  it('refuses a second account in an app that keeps only one, changing nothing', async () => {
+    const store = new AppStore(tmpDir, '134.0.6998.179');
+    await store.load();
+    const first = await store.createAccount({ platform: 'whatsapp', name: 'Kho' });
+    expect(first.variantId).toBe('wa-app');
+    await expect(store.createAccount({ platform: 'whatsapp', name: 'Shop' })).rejects.toThrow(/Kho/);
+    const second = await store.createAccount({ platform: 'whatsapp', name: 'Shop', variantId: 'wa-web' });
+    await expect(
+      store.updateAccount({ id: second.id, name: 'Khác', variantId: 'wa-app' })
+    ).rejects.toThrow(/WhatsApp/);
+    expect(store.getAccountById(second.id)).toMatchObject({ name: 'Shop', variantId: 'wa-web' });
+
+    // From another PC's list the account still arrives, as a page.
+    const [imported] = await store.importAccounts([{ ...first, id: 'whatsapp_other' }]);
+    expect(imported.variantId).toBe('wa-web');
+  });
 });

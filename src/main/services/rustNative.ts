@@ -105,24 +105,25 @@ let cachedAddon: SageNativeAddon | null | undefined;
 let cachedLoadError: string | null = null;
 let cachedLoadedPath: string | null = null;
 
-function buildCandidatePaths(): string[] {
+/** Places a prebuilt native module can be in: packaged app, build output, or the repository. */
+export function nativeBinaryPaths(binaryName: string): string[] {
   const candidates: string[] = [];
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
 
   if (resourcesPath) {
-    candidates.push(path.join(resourcesPath, 'app.asar.unpacked', 'native', 'bin', BINARY_NAME));
-    candidates.push(path.join(resourcesPath, 'native', 'bin', BINARY_NAME));
+    candidates.push(path.join(resourcesPath, 'app.asar.unpacked', 'native', 'bin', binaryName));
+    candidates.push(path.join(resourcesPath, 'native', 'bin', binaryName));
   }
 
   if (typeof __dirname === 'string' && __dirname.length > 0) {
     const unpackedDir = __dirname.includes('app.asar')
       ? __dirname.replace('app.asar', 'app.asar.unpacked')
       : __dirname;
-    candidates.push(path.resolve(unpackedDir, '..', '..', 'native', 'bin', BINARY_NAME));
-    candidates.push(path.resolve(unpackedDir, '..', '..', '..', 'native', 'bin', BINARY_NAME));
+    candidates.push(path.resolve(unpackedDir, '..', '..', 'native', 'bin', binaryName));
+    candidates.push(path.resolve(unpackedDir, '..', '..', '..', 'native', 'bin', binaryName));
   }
 
-  candidates.push(path.resolve(process.cwd(), 'native', 'bin', BINARY_NAME));
+  candidates.push(path.resolve(process.cwd(), 'native', 'bin', binaryName));
 
   return Array.from(new Set(candidates));
 }
@@ -139,7 +140,7 @@ export function getRustNative(): SageNativeAddon | null {
   }
 
   const nativeRequire = createRequire(path.resolve(process.cwd(), 'package.json'));
-  const candidates = buildCandidatePaths();
+  const candidates = nativeBinaryPaths(BINARY_NAME);
   let lastError = 'Binary not found in any candidate path';
 
   for (const candidate of candidates) {

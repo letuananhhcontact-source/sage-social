@@ -4,11 +4,19 @@ import {
   Menu,
   WebContentsView,
   clipboard,
+  nativeTheme,
   shell,
   type ContextMenuParams,
   type MenuItemConstructorOptions
 } from 'electron';
-import { resolveAccountStartUrl } from '@shared/platforms';
+import {
+  accountKind,
+  browserSignInOf,
+  isGoogleSignIn,
+  isSyncedAccount,
+  resolveAccountStartUrl
+} from '@shared/platforms';
+import { describeSurface, PLATFORM_SURFACES } from '@shared/surfaces';
 import type {
   AccountRuntimeStatus,
   AppShortcutAction,
@@ -27,7 +35,23 @@ import {
   resolvePopupNavigation
 } from './zaloGuard';
 
-const VIEWPORT_BORDER_RADIUS = 18;
+const VIEWPORT_BORDER_RADIUS = 14;
+
+/** Runs apart from the page's own scripts and only reads computed styles. */
+const SURFACE_PROBE_WORLD_ID = 991;
+const SURFACE_PROBE = `(() => {
+  const solid = (el) => {
+    for (let node = el; node; node = node.parentElement) {
+      const color = getComputedStyle(node).backgroundColor;
+      const alpha = /^rgba\\(.*,\\s*([\\d.]+)\\)$/.exec(color);
+      if (color && color !== 'transparent' && (!alpha || Number(alpha[1]) >= 0.9)) return color;
+    }
+    return '';
+  };
+  const at = (x, y) => solid(document.elementFromPoint(x, y));
+  const page = solid(document.body) || solid(document.documentElement);
+  return [at(innerWidth * 0.62, 6) || page, page || at(innerWidth / 2, innerHeight / 2)];
+})()`;
 
 export class ViewManager {
   private readonly mainWindow: BrowserWindow;
@@ -51,7 +75,9 @@ export class ViewManager {
   private isWindowFlashing = false;
   private onStatusChanged: (status: AccountRuntimeStatus) => void;
   private onFindResult: (result: FindResultInfo) => void;
+  private onPageLoaded?: (accountId: string) => void;
   private onShortcut?: (action: AppShortcutAction) => void;
+  private onGoogleSignIn?: (accountId: string) => void;
 
   constructor(options: {
     mainWindow: BrowserWindow;
@@ -61,7 +87,9 @@ export class ViewManager {
     accountPreloadPath: string;
     onStatusChanged: (status: AccountRuntimeStatus) => void;
     onFindResult: (result: FindResultInfo) => void;
+    onPageLoaded?: (accountId: string) => void;
     onShortcut?: (action: AppShortcutAction) => void;
+    onGoogleSignIn?: (accountId: string) => void;
   }) {
     this.mainWindow = options.mainWindow;
     this.store = options.store;
@@ -70,7 +98,9 @@ export class ViewManager {
     this.accountPreloadPath = options.accountPreloadPath;
     this.onStatusChanged = options.onStatusChanged;
     this.onFindResult = options.onFindResult;
+    this.onPageLoaded = options.onPageLoaded;
     this.onShortcut = options.onShortcut;
+    this.onGoogleSignIn = options.onGoogleSignIn;
 
     // Clear taskbar highlight cleanly when the user focuses Sage Social
     this.mainWindow.on('focus', () => {
@@ -140,7 +170,6 @@ export class ViewManager {
     const existing = this.statuses.get(account.id);
     if (existing) return existing;
 
-    const isNativeZalo = account.platform === 'zalo' && account.variantId === 'zalo-native';
     const initial: AccountRuntimeStatus = {
       accountId: account.id,
       mounted: this.views.has(account.id),
@@ -151,13 +180,15 @@ export class ViewManager {
       canGoBack: false,
       canGoForward: false,
       syncState:
-        this.store.getSettings().networkVaultEnabled && this.vault.getNetworkRoot()
+        this.store.getSettings().networkVaultEnabled &&
+        this.vault.getNetworkRoot() &&
+        isSyncedAccount(account)
           ? 'synced'
           : 'unconfigured',
       lastSyncedAt: account.lastSyncedAt,
       chatDbBytes: 0,
       mediaBytes: 0,
-      isNativeApp: isNativeZalo
+      isNativeApp: accountKind(account) !== 'web'
     };
     this.statuses.set(account.id, initial);
     return initial;
@@ -287,15 +318,69 @@ export class ViewManager {
     const account = this.store.getAccountById(accountId);
     if (!account) return;
 
-    // Native Zalo PC accounts are rendered by NativeZaloManager (real Zalo.exe), not WebContentsView
-    if (account.platform === 'zalo' && account.variantId === 'zalo-native') {
-      return;
-    }
+    // Real Windows apps have a window of their own and are placed by their managers.
+    if (accountKind(account) !== 'web') return;
 
-    const view = await this.ensureViewMounted(account);
+    // A failed mount is shown in the stage through `mountError`; it must not stop the caller.
+    const view = await this.ensureViewMounted(account).catch(() => null);
+    if (!view) return;
     if (!this.overlayHidden && !this.networkBlocked && this.activeAccountId === accountId) {
       this.attachViewToWindow(view);
       view.webContents.focus();
+      void this.sampleSurface(account.id, view);
+    }
+  }
+
+  /** The page background shows while a view loads, so it follows the app's light/dark setting. */
+  private stageColor(account: SocialAccount): string {
+    const theme = nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
+    return PLATFORM_SURFACES[account.platform][theme];
+  }
+
+  /** Pages repaint by themselves on `prefers-color-scheme`; their colours are read again after. */
+  applyTheme(): void {
+    for (const [accountId, status] of this.statuses) {
+      // A page that follows the app is about to change; the frame should not wait for the reading.
+      if (this.views.has(accountId) && status.surfaceTheme && !this.ownTheme.has(accountId)) {
+        this.updateSyncStatus(accountId, { surfaceTheme: undefined, surfaceColor: undefined });
+      }
+    }
+    for (const [accountId, view] of this.views) {
+      if (view.webContents.isDestroyed()) continue;
+      const account = this.store.getAccountById(accountId);
+      if (!account) continue;
+      view.setBackgroundColor(this.stageColor(account));
+      // Read twice: some pages fade between the two looks.
+      for (const delay of [400, 1_500]) {
+        setTimeout(() => void this.sampleSurface(accountId, view), delay);
+      }
+    }
+  }
+
+  /** Accounts whose page keeps its own light or dark look whatever the app is set to. */
+  private readonly ownTheme = new Set<string>();
+
+  private async sampleSurface(accountId: string, view: WebContentsView): Promise<void> {
+    const status = this.statuses.get(accountId);
+    if (!status || view.webContents.isDestroyed()) return;
+    if (!/^https?:/.test(view.webContents.getURL())) return;
+    try {
+      const [top, page] = (await view.webContents.executeJavaScriptInIsolatedWorld(
+        SURFACE_PROBE_WORLD_ID,
+        [{ code: SURFACE_PROBE }]
+      )) as [string, string];
+      const next = describeSurface(top, page);
+      const appTheme = nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
+      if (next.surfaceTheme && next.surfaceTheme !== appTheme) this.ownTheme.add(accountId);
+      else if (next.surfaceTheme !== status.surfaceTheme) this.ownTheme.delete(accountId);
+      if (
+        next.surfaceTheme &&
+        (next.surfaceColor !== status.surfaceColor || next.surfaceTheme !== status.surfaceTheme)
+      ) {
+        this.updateSyncStatus(accountId, next);
+      }
+    } catch {
+      // The page navigated away meanwhile; it is sampled again when it settles.
     }
   }
 
@@ -315,9 +400,18 @@ export class ViewManager {
       return inflight;
     }
 
-    const task = this.mountViewInternal(account).finally(() => {
-      this.mountingPromises.delete(account.id);
-    });
+    const task = this.mountViewInternal(account)
+      .catch((err: unknown) => {
+        const status = this.getOrInitStatus(account);
+        status.loading = false;
+        status.mounted = false;
+        status.mountError = err instanceof Error ? err.message : String(err);
+        this.onStatusChanged({ ...status });
+        throw err;
+      })
+      .finally(() => {
+        this.mountingPromises.delete(account.id);
+      });
     this.mountingPromises.set(account.id, task);
     return task;
   }
@@ -325,6 +419,7 @@ export class ViewManager {
   private async mountViewInternal(account: SocialAccount): Promise<WebContentsView> {
     const status = this.getOrInitStatus(account);
     status.loading = true;
+    status.mountError = undefined;
     this.onStatusChanged({ ...status });
 
     const { session: ses, hydrateResult } = await this.sessionManager.ensureSession(account);
@@ -359,7 +454,7 @@ export class ViewManager {
     });
 
     view.setBorderRadius(VIEWPORT_BORDER_RADIUS);
-    view.setBackgroundColor('#0f111a');
+    view.setBackgroundColor(this.stageColor(latestAcc));
     view.webContents.setUserAgent(latestAcc.fingerprint.userAgent);
     view.webContents.setAudioMuted(latestAcc.muted);
 
@@ -382,6 +477,10 @@ export class ViewManager {
       status.canGoForward = wc.navigationHistory.canGoForward();
       wc.setZoomFactor(curAcc.zoomFactor || 1);
       this.onStatusChanged({ ...status });
+      void this.sampleSurface(account.id, view);
+      // Single-page apps draw their header a moment after the load event.
+      setTimeout(() => void this.sampleSurface(account.id, view), 2_500);
+      this.onPageLoaded?.(account.id);
     });
 
     wc.on('did-navigate', (_e, url) => {
@@ -522,6 +621,7 @@ export class ViewManager {
     // inside a session-bound child BrowserWindow with full audio/WebRTC/autoplay support,
     // while unwrapping Meta link-shims and opening external links in the system browser.
     this.bindPopupWindowOpenHandler(wc, latestAcc, ses);
+    this.watchGoogleSignIn(wc, account.id);
 
     // Warm start the target platform URL
     const startUrl = resolveAccountStartUrl(
@@ -544,7 +644,7 @@ export class ViewManager {
   async warmKeepAliveAccounts(): Promise<void> {
     const accounts = this.store.getAccounts();
     for (const acc of accounts) {
-      if (acc.platform === 'zalo' && acc.variantId === 'zalo-native') continue;
+      if (accountKind(acc) !== 'web') continue;
       if (acc.keepAlive && !this.views.has(acc.id)) {
         await this.ensureViewMounted(acc).catch(() => {});
       }
@@ -563,7 +663,10 @@ export class ViewManager {
 
   reloadActive(ignoreCache = false): void {
     const view = this.getActiveView();
-    if (!view) return;
+    if (!view) {
+      if (this.activeAccountId) void this.activateAccount(this.activeAccountId);
+      return;
+    }
     if (ignoreCache) {
       view.webContents.reloadIgnoringCache();
     } else {
@@ -631,7 +734,8 @@ export class ViewManager {
       this.onFindResult({ activeMatchOrdinal: 0, matches: 0 });
       return;
     }
-    view.webContents.findInPage(text, { forward, findNext });
+    // Electron's `findNext` means the opposite of its name: true starts a new search.
+    view.webContents.findInPage(text, { forward, findNext: !findNext });
   }
 
   stopFindInActive(): void {
@@ -652,6 +756,17 @@ export class ViewManager {
     if (!view || view.webContents.isDestroyed()) return;
     const url = resolveAccountStartUrl(account.platform, account.variantId, account.customUrl);
     await view.webContents.loadURL(url, { userAgent: account.fingerprint.userAgent }).catch(() => {});
+  }
+
+  /** Opens the account's page again after it was signed in from outside. */
+  async reopenSignedIn(account: SocialAccount, stored: Record<string, string>): Promise<void> {
+    await this.navigateAccountToVariant(account);
+    const wc = this.getWebContents(account.id);
+    if (!wc || Object.keys(stored).length === 0) return;
+    await wc.executeJavaScript(
+      `for (const [key, value] of Object.entries(${JSON.stringify(stored)})) localStorage.setItem(key, value)`
+    );
+    await this.navigateAccountToVariant(account);
   }
 
   async destroyAccountView(accountId: string): Promise<void> {
@@ -706,12 +821,18 @@ export class ViewManager {
 
   setAllSyncState(state: VaultSyncState): void {
     for (const acc of this.store.getAccounts()) {
+      if (!isSyncedAccount(acc)) continue;
       this.updateSyncStatus(acc.id, { syncState: state });
     }
   }
 
   getMountedAccountIds(): string[] {
     return Array.from(this.views.keys());
+  }
+
+  getWebContents(accountId: string): Electron.WebContents | null {
+    const view = this.views.get(accountId);
+    return view && !view.webContents.isDestroyed() ? view.webContents : null;
   }
 
   private getActiveView(): WebContentsView | null {
@@ -757,10 +878,12 @@ export class ViewManager {
       const latestAccount = this.store.getAccountById(account.id) || account;
       const openExternal = this.store.getSettings().openExternalLinksInBrowser;
       const openerHost = safeGetHostname(wc.getURL());
+      if (this.sendToRealBrowser(account.id, url)) return { action: 'deny' };
       const { decision, resolvedUrl } = resolvePopupNavigation(
         latestAccount.platform,
         url,
-        openExternal
+        openExternal,
+        latestAccount.customUrl
       );
 
       if (decision === 'deny') {
@@ -839,7 +962,12 @@ export class ViewManager {
           pwc.on('will-navigate', (event, navUrl) => {
             const curAcc = this.store.getAccountById(account.id) || latestAccount;
             const allowExternal = this.store.getSettings().openExternalLinksInBrowser;
-            const navRes = resolvePopupNavigation(curAcc.platform, navUrl, allowExternal);
+            const navRes = resolvePopupNavigation(
+              curAcc.platform,
+              navUrl,
+              allowExternal,
+              curAcc.customUrl
+            );
             if (navRes.decision === 'deny') {
               event.preventDefault();
               return;
@@ -868,11 +996,49 @@ export class ViewManager {
           });
 
           this.bindPopupWindowOpenHandler(pwc, latestAccount, ses);
+          this.watchGoogleSignIn(pwc, account.id, popup);
           this.trackPopupWindow(account.id, popup);
           void features;
           return pwc;
         }
       };
+    });
+  }
+
+  /** Google turns down every app that embeds a browser, so its sign-in goes to Chrome or Edge. */
+  private sendToRealBrowser(accountId: string, url: string): boolean {
+    const account = this.store.getAccountById(accountId);
+    if (!this.onGoogleSignIn || !account || !browserSignInOf(account) || !isGoogleSignIn(url)) {
+      return false;
+    }
+    this.onGoogleSignIn(accountId);
+    return true;
+  }
+
+  private watchGoogleSignIn(wc: Electron.WebContents, accountId: string, popup?: BrowserWindow): void {
+    // An account may simply start on a Google page, which must not open a browser every time.
+    let byPerson = Boolean(popup);
+    const leave = (): void => {
+      if (popup) setImmediate(() => !popup.isDestroyed() && popup.destroy());
+    };
+    wc.on('will-navigate', (event) => {
+      byPerson = true;
+      if (!this.sendToRealBrowser(accountId, event.url)) return;
+      event.preventDefault();
+      leave();
+    });
+    wc.on('will-redirect', (event) => {
+      if (!event.isMainFrame || !byPerson) return;
+      if (!this.sendToRealBrowser(accountId, event.url)) return;
+      event.preventDefault();
+      leave();
+    });
+    wc.on('did-navigate', (_event, url) => {
+      byPerson = Boolean(popup);
+      if (url.includes('/rejected')) this.sendToRealBrowser(accountId, url);
+    });
+    wc.on('did-navigate-in-page', (_event, url, isMainFrame) => {
+      if (isMainFrame && url.includes('/rejected')) this.sendToRealBrowser(accountId, url);
     });
   }
 
@@ -1035,7 +1201,7 @@ function safeGetHostname(rawUrl: string): string {
 function matchAppShortcut(input: Electron.Input): AppShortcutAction | null {
   if (!input.control || input.alt || input.meta) return null;
 
-  if (!input.shift && input.key >= '1' && input.key <= '5') {
+  if (!input.shift && input.key >= '1' && input.key <= '9') {
     return { type: 'switch-platform', index: Number(input.key) - 1 };
   }
   if (input.key === 'Tab') {
@@ -1093,20 +1259,20 @@ function buildLoadErrorDataUrl(
 <meta charset="utf-8" />
 <title>Không thể tải trang — ${safeName}</title>
 <style>
+  :root{color-scheme:light dark;--bg:#f5f5f7;--text:#1d1d1f;--text2:#5b5b60;--code:#e9e9ed;--blue:#0071ec}
+  @media (prefers-color-scheme:dark){
+    :root{--bg:#1c1c1e;--text:#f5f5f7;--text2:#aeaeb2;--code:#2c2c2e;--blue:#0974df}
+  }
   *{box-sizing:border-box;margin:0;padding:0}
   body{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;
-    font-family:'Segoe UI',-apple-system,sans-serif;color:#f1f5f9;
-    background:radial-gradient(circle at 20% 20%,rgba(56,189,248,.16),transparent 45%),#0b1122}
-  .card{max-width:480px;width:100%;padding:28px 30px;border-radius:22px;text-align:center;
-    background:rgba(20,28,48,.82);border:1px solid rgba(255,255,255,.14);
-    box-shadow:0 24px 60px rgba(0,0,0,.45)}
-  h1{font-size:18px;font-weight:700;margin-bottom:8px}
-  p{font-size:13px;color:rgba(203,213,225,.82);line-height:1.6;margin-bottom:14px;word-break:break-word}
-  code{display:block;font-size:11.5px;color:#94a3b8;background:rgba(2,6,23,.55);
-    padding:8px 10px;border-radius:10px;margin-bottom:18px;word-break:break-all}
-  button{padding:10px 20px;border-radius:12px;border:1px solid rgba(255,255,255,.35);
-    background:linear-gradient(135deg,#0068FF,#38BDF8);color:#fff;font-size:13px;
-    font-weight:600;cursor:pointer}
+    font-family:'Segoe UI Variable Text','Segoe UI',sans-serif;color:var(--text);background:var(--bg)}
+  .card{max-width:440px;width:100%;text-align:center}
+  h1{font-size:17px;font-weight:600;margin-bottom:8px}
+  p{font-size:13px;color:var(--text2);line-height:1.55;margin-bottom:16px}
+  code{display:block;font-size:11.5px;color:var(--text2);background:var(--code);
+    padding:8px 10px;border-radius:8px;margin-bottom:18px;word-break:break-all}
+  button{min-height:30px;padding:0 16px;border-radius:15px;border:0;background:var(--blue);color:#fff;
+    font:600 13px 'Segoe UI Variable Text','Segoe UI',sans-serif;cursor:pointer}
   button:hover{filter:brightness(1.08)}
 </style>
 </head>

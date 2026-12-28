@@ -13,14 +13,25 @@ export interface PathAccessResult {
   error?: string;
 }
 
+/** Probes whose filesystem call is still stuck inside Windows, keyed by path. */
+const hangingProbes = new Map<string, Promise<PathAccessResult>>();
+
 /**
  * Probes whether a local or SMB/UNC path is reachable and writable within a short timeout
  * so an offline network share never hangs Electron startup or UI interactions.
+ *
+ * A timed-out call keeps occupying one of Node's few filesystem threads until Windows gives up on
+ * the dead share, so a second probe joins the stuck one instead of blocking another thread
+ * (four stuck probes used to freeze every file operation of the app, local ones included).
+ *
+ * `deep: false` only reads the folder; the default also writes a small file to prove write access.
  */
 export async function probePathAccess(
   targetPath: string,
-  timeoutMs = 2500
+  timeoutMs = 2500,
+  options: { deep?: boolean } = {}
 ): Promise<PathAccessResult> {
+  const deep = options.deep !== false;
   if (!targetPath || !targetPath.trim()) {
     return { reachable: false, writable: false, error: 'Chưa cấu hình đường dẫn ổ đĩa Network' };
   }
@@ -64,6 +75,8 @@ export async function probePathAccess(
         };
       }
 
+      if (!deep) return { reachable: true, writable: true };
+
       // Test write permissions via a transient probe file only inside an existing directory
       const testFile = path.join(
         probeDir,
@@ -87,10 +100,17 @@ export async function probePathAccess(
     }
   };
 
+  const hangKey = `${deep ? 'rw' : 'r'}|${normalized.toLowerCase()}`;
+  let running = hangingProbes.get(hangKey);
+  if (!running) {
+    running = work().finally(() => hangingProbes.delete(hangKey));
+    hangingProbes.set(hangKey, running);
+  }
+
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race<PathAccessResult>([
-      work(),
+      running,
       new Promise<PathAccessResult>((resolve) => {
         timer = setTimeout(() => {
           resolve({
@@ -353,6 +373,20 @@ export async function detectWindowsNetworkDrives(): Promise<NetworkDriveOption[]
   } catch {
     return [];
   }
+}
+
+/**
+ * Rewrites `Z:\\folder` as `\\\\server\\share\\folder` using the UNC root Windows mapped to the letter.
+ * Returns '' when the path is not on that drive letter.
+ */
+export function toUncPath(mappedPath: string, driveRoot: string, uncRoot: string): string {
+  const letter = /^([A-Za-z]:)/.exec(mappedPath.trim())?.[1];
+  const rootLetter = /^([A-Za-z]:)/.exec(driveRoot.trim())?.[1];
+  if (!letter || !rootLetter || letter.toLowerCase() !== rootLetter.toLowerCase()) return '';
+  if (!uncRoot.startsWith('\\\\')) return '';
+  const rest = path.win32.normalize(mappedPath.trim()).slice(letter.length).replace(/^\\+/, '');
+  const base = uncRoot.replace(/\\+$/, '');
+  return rest ? `${base}\\${rest}` : base;
 }
 
 /**

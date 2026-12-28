@@ -7,6 +7,7 @@ import type {
   SocialAccount,
   VaultSnapshotInfo
 } from '@shared/types';
+import { assertTreeCopied, copyFileVerified, listTree, mirrorTree, sumBytes } from './dataTransfer';
 import { probePathAccess } from './networkDrive';
 import { getRustNative } from './rustNative';
 
@@ -63,6 +64,8 @@ export interface SyncProfileResult {
   syncedAt: string;
   totalBytes: number;
   chatDbBytes: number;
+  /** Set when another PC holds the account, so nothing was written. */
+  conflictOwner?: string;
   error?: string;
 }
 
@@ -110,6 +113,9 @@ const NATIVE_ZALO_IGNORED_DIRS = new Set([
   'cal',
   'tf-models'
 ]);
+
+/** Saved files in the local data folder: downloads kept on this PC, and those waiting for the network. */
+const LOCAL_FILE_DIRS = ['media', 'downloads'];
 
 const LOCK_STALE_MS = 3 * 60 * 1000;
 const DEFAULT_NATIVE_SNAPSHOT_INTERVAL_MS = 30 * 60 * 1000;
@@ -163,23 +169,76 @@ export class NetworkVaultService {
     this.localDownloadFallbackRoot = localDownloadFallbackRoot;
   }
 
+  /** Size of what `migrateLocalStorageData` would copy. */
+  async measureLocalData(dataDir: string): Promise<number> {
+    let total = 0;
+    for (const sub of ['profiles-runtime', ...LOCAL_FILE_DIRS]) {
+      total += sumBytes(
+        await listTree(path.join(dataDir, sub), { ignoredDirs: NATIVE_ZALO_IGNORED_DIRS })
+      );
+    }
+    return total;
+  }
+
   /**
-   * Migrates local account runtime profiles (`profiles-runtime/`) safely from one local
-   * drive/folder (e.g. C:) to another (e.g. D:), skipping volatile caches & lock files.
+   * Copies account profiles and saved files from one local folder (e.g. C:) to another (e.g. D:),
+   * skipping volatile caches & lock files. Files that Chromium still holds are left to
+   * `finishLocalMove`.
    */
   async migrateLocalStorageData(
     fromDataDir: string,
     toDataDir: string
   ): Promise<{ copiedFiles: number; totalBytes: number }> {
+    // `Local State` holds the key Chromium encrypts every cookie with. Without it the moved
+    // profiles open logged out.
+    const localState = path.join(fromDataDir, 'Local State');
+    if ((await pathExists(localState)) && !(await pathExists(path.join(toDataDir, 'Local State')))) {
+      await fs.mkdir(toDataDir, { recursive: true });
+      await fs.copyFile(localState, path.join(toDataDir, 'Local State'));
+    }
+
+    let files = 0;
+    let bytes = 0;
+    for (const sub of LOCAL_FILE_DIRS) {
+      const res = await mirrorTree(path.join(fromDataDir, sub), path.join(toDataDir, sub));
+      files += res.totalFiles;
+      bytes += res.totalBytes;
+    }
+
     const srcRuntime = path.join(fromDataDir, 'profiles-runtime');
     const destRuntime = path.join(toDataDir, 'profiles-runtime');
     if (!(await pathExists(srcRuntime))) {
       await fs.mkdir(destRuntime, { recursive: true });
-      return { copiedFiles: 0, totalBytes: 0 };
+      return { copiedFiles: files, totalBytes: bytes };
     }
 
-    const res = await copyDirTolerant(srcRuntime, destRuntime, NATIVE_ZALO_IGNORED_DIRS);
-    return { copiedFiles: res.fileCount, totalBytes: res.totalBytes };
+    // Keeps timestamps, so `finishLocalMove` has only the changed files left to copy.
+    const res = await syncDirIncremental(srcRuntime, destRuntime, NATIVE_ZALO_IGNORED_DIRS, false);
+    return { copiedFiles: files + res.fileCount, totalBytes: bytes + res.totalBytes };
+  }
+
+  /**
+   * Second half of a local move, run by the restarted app before it opens any account: copies the
+   * files the previous process had locked (cookies above all) or changed until it closed.
+   */
+  async finishLocalMove(fromDataDir: string, toDataDir: string): Promise<void> {
+    const from = path.join(fromDataDir, 'profiles-runtime');
+    const to = path.join(toDataDir, 'profiles-runtime');
+    for (const profile of await listLocalProfileDirs(from)) {
+      const src = path.join(from, profile);
+      const dest = path.join(to, profile);
+      for (let attempt = 1; ; attempt += 1) {
+        await syncDirIncremental(src, dest, NATIVE_ZALO_IGNORED_DIRS, true);
+        try {
+          await assertTreeCopied(src, dest, NATIVE_ZALO_IGNORED_DIRS, isVolatileProfileFile);
+          break;
+        } catch (err) {
+          // Child processes of the old app may take a moment to let go of their files.
+          if (attempt >= 8) throw err;
+          await new Promise((resolve) => setTimeout(resolve, 500 * attempt));
+        }
+      }
+    }
   }
 
   getLocalProfileDir(accountId: string): string {
@@ -190,12 +249,73 @@ export class NetworkVaultService {
     return path.join(this.localRuntimeRoot, '_zalo-native', accountId);
   }
 
+  /** For Windows apps that can be told where to keep their data (Telegram). */
+  getLocalAppHome(accountId: string): string {
+    return path.join(this.localRuntimeRoot, '_apps', accountId);
+  }
+
   /**
    * Direct live Native Zalo PC home on the Network Drive (`<NetworkRoot>/zalo-live/<accountId>`),
    * keeping 100% of ZaloData, chat DB, media, and cache off local C:/D: drives.
    */
   getDirectNetworkZaloHome(accountId: string): string {
     return path.join(this.networkRoot, 'zalo-live', accountId);
+  }
+
+  /**
+   * Brings a Zalo PC profile that has been running straight off the Network Drive (`zalo-live`)
+   * back to the local runtime folder. The network copy is left untouched.
+   */
+  async copyLiveZaloHomeToLocal(accountId: string): Promise<boolean> {
+    const liveHome = this.getDirectNetworkZaloHome(accountId);
+    const liveData = path.join(liveHome, 'AppData', 'Roaming', 'ZaloData');
+    if (!(await pathExists(liveData))) return false;
+    const localHome = this.getLocalNativeZaloHome(accountId);
+    for (const sub of ['AppData', 'Documents', 'Downloads']) {
+      const src = path.join(liveHome, sub);
+      if (!(await pathExists(src))) continue;
+      const dest = path.join(localHome, sub);
+      await syncDirIncremental(src, dest, NATIVE_ZALO_IGNORED_DIRS, false);
+      await assertTreeCopied(src, dest, NATIVE_ZALO_IGNORED_DIRS, isVolatileProfileFile);
+    }
+    return true;
+  }
+
+  /** Size of what a switch to local storage would have to download for this account. */
+  async measurePendingDownload(
+    account: SocialAccount,
+    preferDirectNetwork: boolean
+  ): Promise<number> {
+    const isNativeZalo = account.platform === 'zalo' && account.variantId === 'zalo-native';
+    if (isNativeZalo && preferDirectNetwork) {
+      return computeDirectorySize(this.getDirectNetworkZaloHome(account.id));
+    }
+    const localDir = isNativeZalo
+      ? this.getLocalNativeZaloHome(account.id)
+      : this.getLocalProfileDir(account.id);
+    const localRev = await this.getLocalRevision(account);
+    const hasLocal = isNativeZalo
+      ? await pathExists(path.join(localDir, 'AppData', 'Roaming', 'ZaloData', 'config.json'))
+      : await directoryHasProfileData(localDir);
+    const networkMeta = await this.getVaultCurrentMeta(account);
+    if (hasLocal && (!networkMeta || networkMeta.revision <= localRev)) return 0;
+    return networkMeta?.totalBytes ?? 0;
+  }
+
+  /** Size of what a switch to the Network Drive would upload for this account. */
+  async measureLocalProfile(account: SocialAccount): Promise<number> {
+    if (account.platform === 'zalo' && account.variantId === 'zalo-native') {
+      const home = this.getLocalNativeZaloHome(account.id);
+      return (
+        (await computeDirectorySize(path.join(home, 'AppData', 'Roaming', 'ZaloData'))) +
+        (await computeDirectorySize(path.join(home, 'AppData', 'Local', 'ZaloPC')))
+      );
+    }
+    let total = 0;
+    for (const entry of CRITICAL_PROFILE_ENTRIES) {
+      total += await computeDirectorySize(path.join(this.getLocalProfileDir(account.id), entry));
+    }
+    return total;
   }
 
   /**
@@ -245,11 +365,14 @@ export class NetworkVaultService {
     return path.join(this.getVaultProfileRoot(accountId), 'snapshots');
   }
 
-  async isReachable(timeoutMs = 2500): Promise<{ reachable: boolean; writable: boolean; error?: string }> {
+  async isReachable(
+    timeoutMs = 2500,
+    options: { deep?: boolean } = {}
+  ): Promise<{ reachable: boolean; writable: boolean; error?: string }> {
     if (!this.networkRoot) {
       return { reachable: false, writable: false, error: 'Chưa cấu hình ổ đĩa Network' };
     }
-    return probePathAccess(this.networkRoot, timeoutMs);
+    return probePathAccess(this.networkRoot, timeoutMs, options);
   }
 
   async ensureVaultInitialized(): Promise<boolean> {
@@ -404,7 +527,13 @@ export class NetworkVaultService {
     if (networkMeta && (!localHasData || networkMeta.revision > localRev)) {
       const validCurrent = await directoryHasProfileData(vaultCurrentDir);
       if (validCurrent) {
-        await copyProfileEntries(vaultCurrentDir, localDir);
+        await downloadVerified(
+          async () => {
+            await copyProfileEntries(vaultCurrentDir, localDir);
+            await assertProfileEntriesCopied(vaultCurrentDir, localDir);
+          },
+          localHasData ? null : () => removeProfileEntries(localDir)
+        );
         await atomicWriteJson(path.join(localDir, '.sage-meta.json'), networkMeta);
         const portableCookies = await this.readPortableCookies(account.id);
         return {
@@ -423,7 +552,13 @@ export class NetworkVaultService {
       for (const snap of snapshots) {
         const snapDir = path.join(this.getVaultSnapshotsDir(account.id), snap.id);
         if (await directoryHasProfileData(snapDir)) {
-          await copyProfileEntries(snapDir, localDir);
+          await downloadVerified(
+            async () => {
+              await copyProfileEntries(snapDir, localDir);
+              await assertProfileEntriesCopied(snapDir, localDir);
+            },
+            () => removeProfileEntries(localDir)
+          );
           const snapMeta = await this.readJson<ProfileVaultMeta>(path.join(snapDir, 'meta.json'));
           if (snapMeta) {
             await atomicWriteJson(path.join(localDir, '.sage-meta.json'), snapMeta);
@@ -508,7 +643,8 @@ export class NetworkVaultService {
         };
       }
 
-      await this.acquireProfileLock(account.id);
+      const lock = await this.acquireProfileLock(account.id);
+      if (!lock.acquired) return lockedByOtherMachine(account, lock.conflict);
 
       const profileRoot = this.getVaultProfileRoot(account.id);
       const currentDir = this.getVaultCurrentDir(account.id);
@@ -644,7 +780,10 @@ export class NetworkVaultService {
 
     if (networkMeta && (!targetHasData || networkMeta.revision > localRev)) {
       if (await pathExists(path.join(vaultCurrent, 'ZaloData'))) {
-        await copyNativeZaloFromVault(vaultCurrent, targetHome);
+        await downloadVerified(
+          () => copyNativeZaloFromVault(vaultCurrent, targetHome),
+          targetHasData ? null : () => removeNativeZaloData(targetHome)
+        );
         await atomicWriteJson(path.join(targetHome, '.sage-meta.json'), networkMeta);
         return {
           hydrated: true,
@@ -661,7 +800,10 @@ export class NetworkVaultService {
       for (const snap of snaps) {
         const snapDir = path.join(this.getVaultNativeZaloRoot(account.id), 'snapshots', snap.id);
         if (await pathExists(path.join(snapDir, 'ZaloData'))) {
-          await copyNativeZaloFromVault(snapDir, targetHome);
+          await downloadVerified(
+            () => copyNativeZaloFromVault(snapDir, targetHome),
+            () => removeNativeZaloData(targetHome)
+          );
           const snapMeta = await this.readJson<ProfileVaultMeta>(path.join(snapDir, 'meta.json'));
           if (snapMeta) {
             await atomicWriteJson(path.join(targetHome, '.sage-meta.json'), snapMeta);
@@ -766,7 +908,8 @@ export class NetworkVaultService {
         };
       }
 
-      await this.acquireProfileLock(account.id);
+      const lock = await this.acquireProfileLock(account.id);
+      if (!lock.acquired) return lockedByOtherMachine(account, lock.conflict);
 
       const vaultRoot = this.getVaultNativeZaloRoot(account.id);
       const currentDir = path.join(vaultRoot, 'current');
@@ -835,7 +978,9 @@ export class NetworkVaultService {
       const netMediaTarget = path.join(this.networkRoot, 'media', 'zalo', slug);
       for (const sub of [
         path.join(sourceHome, 'Documents', 'Zalo Received Files'),
-        path.join(sourceHome, 'Downloads')
+        path.join(sourceHome, 'Downloads'),
+        // Where Zalo saves files when it was opened while the Network Drive was down
+        path.join(path.dirname(this.localRuntimeRoot), 'media', 'zalo', slug)
       ]) {
         if (await pathExists(sub)) {
           await syncDirIncremental(sub, netMediaTarget, NATIVE_ZALO_IGNORED_DIRS, false);
@@ -943,13 +1088,33 @@ export class NetworkVaultService {
     }
   }
 
-  async getVaultCurrentMeta(account: SocialAccount): Promise<ProfileVaultMeta | null> {
-    if (!this.networkRoot) return null;
+  async getVaultCurrentMeta(
+    account: SocialAccount,
+    vaultRoot = this.networkRoot
+  ): Promise<ProfileVaultMeta | null> {
+    if (!vaultRoot) return null;
     const isNative = account.platform === 'zalo' && account.variantId === 'zalo-native';
-    const currentDir = isNative
-      ? path.join(this.getVaultNativeZaloRoot(account.id), 'current')
-      : this.getVaultCurrentDir(account.id);
-    return this.readJson<ProfileVaultMeta>(path.join(currentDir, 'meta.json'));
+    return this.readJson<ProfileVaultMeta>(
+      path.join(vaultRoot, isNative ? 'zalo-native' : 'profiles', account.id, 'current', 'meta.json')
+    );
+  }
+
+  /** Name of the PC that put a newer copy of this account in the vault than the one kept here. */
+  async findNewerVaultCopy(account: SocialAccount, vaultRoot: string): Promise<string | undefined> {
+    const localRev = await this.getLocalRevision(account);
+    const vaultMeta = await this.getVaultCurrentMeta(account, vaultRoot);
+    return vaultMeta && vaultMeta.revision > localRev ? vaultMeta.machineName : undefined;
+  }
+
+  private async getLocalRevision(account: SocialAccount): Promise<number> {
+    const isNative = account.platform === 'zalo' && account.variantId === 'zalo-native';
+    const localDir = isNative
+      ? this.getLocalNativeZaloHome(account.id)
+      : this.getLocalProfileDir(account.id);
+    const meta =
+      (await this.readJson<ProfileVaultMeta>(path.join(localDir, '.sage-meta.json'))) ||
+      (await this.readJson<ProfileVaultMeta>(path.join(localDir, '.prism-meta.json')));
+    return meta?.revision ?? account.vaultRevision ?? 0;
   }
 
   /**
@@ -1189,35 +1354,63 @@ export class NetworkVaultService {
     return { chatDbBytes, mediaBytes };
   }
 
+  /** Local folder a download is written to first; mirrors `media/<platform>/<account>/<month>`. */
+  getDownloadQueueDir(account: SocialAccount, now = new Date()): string {
+    const ym = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    return path.join(
+      this.localDownloadFallbackRoot,
+      account.platform,
+      slugifyAccountName(account.name, account.id),
+      ym
+    );
+  }
+
+  /**
+   * Moves one finished download from the local queue to the same place under `media/` on the
+   * Network Drive. The local file is removed only after the network copy has been checked.
+   */
+  async moveQueuedDownloadToNetwork(queuedFile: string): Promise<string> {
+    const rel = path.relative(this.localDownloadFallbackRoot, queuedFile);
+    if (!this.networkRoot || !rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new Error('Tệp không nằm trong hàng chờ tải xuống');
+    }
+    const parsed = path.parse(path.join(this.networkRoot, 'media', rel));
+    let dest = path.join(parsed.dir, parsed.base);
+    for (let i = 2; await pathExists(dest); i += 1) {
+      dest = path.join(parsed.dir, `${parsed.name} (${i})${parsed.ext}`);
+    }
+    await copyFileVerified(queuedFile, dest);
+    await fs.unlink(queuedFile).catch(() => {});
+    return dest;
+  }
+
   /**
    * Moves any media files downloaded while the network drive was offline onto the Network Drive.
    */
   async flushQueuedDownloadsToNetwork(): Promise<number> {
     if (!this.networkRoot) return 0;
-    const access = await this.isReachable(1500);
+    const access = await this.isReachable(4000);
     if (!access.reachable || !access.writable) return 0;
     if (!(await pathExists(this.localDownloadFallbackRoot))) return 0;
 
     let movedCount = 0;
-    const walk = async (dir: string, relBase: string): Promise<void> => {
+    const walk = async (dir: string): Promise<void> => {
       const entries = await fs.readdir(dir, { withFileTypes: true });
       for (const entry of entries) {
         const fullSrc = path.join(dir, entry.name);
-        const rel = path.join(relBase, entry.name);
         if (entry.isDirectory()) {
-          await walk(fullSrc, rel);
+          await walk(fullSrc);
         } else if (entry.isFile()) {
-          const dest = path.join(this.networkRoot, 'media', rel);
-          await fs.mkdir(path.dirname(dest), { recursive: true });
-          await fs.copyFile(fullSrc, dest);
-          await fs.unlink(fullSrc).catch(() => {});
+          // Chromium is still writing this one.
+          if (entry.name.endsWith('.crdownload')) continue;
+          await this.moveQueuedDownloadToNetwork(fullSrc);
           movedCount += 1;
         }
       }
     };
 
     try {
-      await walk(this.localDownloadFallbackRoot, '');
+      await walk(this.localDownloadFallbackRoot);
     } catch {
       // Partial flush is safe; remaining files retry next cycle
     }
@@ -1227,6 +1420,7 @@ export class NetworkVaultService {
   async deleteAccountData(accountId: string, deleteFromNetwork: boolean): Promise<void> {
     await fs.rm(this.getLocalProfileDir(accountId), { recursive: true, force: true }).catch(() => {});
     await fs.rm(this.getLocalNativeZaloHome(accountId), { recursive: true, force: true }).catch(() => {});
+    await fs.rm(this.getLocalAppHome(accountId), { recursive: true, force: true }).catch(() => {});
     if (deleteFromNetwork && this.networkRoot) {
       await fs.rm(this.getVaultProfileRoot(accountId), { recursive: true, force: true }).catch(() => {});
       await fs.rm(this.getVaultNativeZaloRoot(accountId), { recursive: true, force: true }).catch(() => {});
@@ -1297,8 +1491,11 @@ export class NetworkVaultService {
       const raw = (await fs.readFile(keyPath, 'utf8')).trim();
       const buf = Buffer.from(raw, 'hex');
       if (buf.length === 32) return buf;
-    } catch {
-      // generate fresh key
+    } catch (err) {
+      // Only a missing file means "new vault". Replacing the key after a network hiccup would make
+      // every saved login on the vault unreadable.
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+      if (!(await pathExists(this.networkRoot))) throw err;
     }
     const fresh = crypto.randomBytes(32);
     await fs.mkdir(this.networkRoot, { recursive: true });
@@ -1333,6 +1530,93 @@ export class NetworkVaultService {
     } catch {
       return null;
     }
+  }
+}
+
+function lockedByOtherMachine(
+  account: SocialAccount,
+  conflict?: VaultLockInfo
+): SyncProfileResult {
+  return {
+    success: false,
+    revision: account.vaultRevision,
+    syncedAt: account.lastSyncedAt || '',
+    totalBytes: 0,
+    chatDbBytes: 0,
+    conflictOwner: conflict?.machineName,
+    error: `Tài khoản đang mở trên máy "${conflict?.machineName || 'khác'}" nên chưa ghi đè dữ liệu trên ổ Network`
+  };
+}
+
+/**
+ * Runs a vault -> PC copy with retries. When the profile was empty beforehand, a copy that never
+ * completes is removed again: opening it would log the account out and later overwrite the good
+ * copy on the Network Drive.
+ */
+async function downloadVerified(
+  copy: () => Promise<void>,
+  discardPartial: (() => Promise<void>) | null
+): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await copy();
+      return;
+    } catch (err) {
+      if (attempt < 3) {
+        await new Promise((resolve) => setTimeout(resolve, 1500 * attempt));
+        continue;
+      }
+      await discardPartial?.();
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`Chưa tải đủ dữ liệu tài khoản từ ổ Network: ${reason}`);
+    }
+  }
+}
+
+/** `<account>` for web accounts, `_zalo-native/<account>` for Zalo PC, `_apps/<account>` for others. */
+async function listLocalProfileDirs(runtimeRoot: string): Promise<string[]> {
+  const subDirs = async (dir: string): Promise<string[]> =>
+    (await fs.readdir(dir, { withFileTypes: true }).catch(() => []))
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+  const grouped = ['_zalo-native', '_apps'];
+  const nested = await Promise.all(
+    grouped.map(async (group) =>
+      (await subDirs(path.join(runtimeRoot, group))).map((name) => path.join(group, name))
+    )
+  );
+  return [
+    ...(await subDirs(runtimeRoot)).filter((name) => !grouped.includes(name)),
+    ...nested.flat()
+  ];
+}
+
+async function removeProfileEntries(profileDir: string): Promise<void> {
+  for (const entryName of CRITICAL_PROFILE_ENTRIES) {
+    await fs.rm(path.join(profileDir, entryName), { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function removeNativeZaloData(home: string): Promise<void> {
+  for (const target of [
+    path.join(home, 'AppData', 'Roaming', 'ZaloData'),
+    path.join(home, 'AppData', 'Local', 'ZaloPC')
+  ]) {
+    await fs.rm(target, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function isVolatileProfileFile(name: string): boolean {
+  return IGNORED_FILE_NAMES.has(name) || name.endsWith('.tmp') || name.endsWith('-shm');
+}
+
+/** A share that drops mid-copy must not leave a partial profile marked as up to date. */
+async function assertProfileEntriesCopied(srcRoot: string, destRoot: string): Promise<void> {
+  for (const entryName of CRITICAL_PROFILE_ENTRIES) {
+    const src = path.join(srcRoot, entryName);
+    const stat = await fs.stat(src).catch(() => null);
+    if (!stat?.isDirectory()) continue;
+    await assertTreeCopied(src, path.join(destRoot, entryName), undefined, isVolatileProfileFile);
   }
 }
 
@@ -1665,7 +1949,14 @@ async function copyNativeZaloFromVault(vaultDir: string, localHome: string): Pro
 
   const zaloDataSrc = path.join(vaultDir, 'ZaloData');
   if (await pathExists(zaloDataSrc)) {
-    await copyDirTolerant(zaloDataSrc, path.join(roamingDir, 'ZaloData'), NATIVE_ZALO_IGNORED_DIRS);
+    const zaloDataDest = path.join(roamingDir, 'ZaloData');
+    await copyDirTolerant(zaloDataSrc, zaloDataDest, NATIVE_ZALO_IGNORED_DIRS);
+    await assertTreeCopied(
+      zaloDataSrc,
+      zaloDataDest,
+      NATIVE_ZALO_IGNORED_DIRS,
+      isVolatileProfileFile
+    );
   }
 
   const zmetaSrc = path.join(vaultDir, 'zmeta.json');

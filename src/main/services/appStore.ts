@@ -1,7 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { ACCOUNT_ACCENT_SWATCHES, PLATFORMS } from '@shared/platforms';
+import {
+  ACCOUNT_ACCENT_SWATCHES,
+  accountUsingApp,
+  DESKTOP_APPS,
+  normalizeSiteUrl,
+  PLATFORMS
+} from '@shared/platforms';
 import type {
   AppSettings,
   CreateAccountInput,
@@ -25,18 +31,69 @@ const DEFAULT_SETTINGS: AppSettings = {
   storageConfigured: false,
   networkVaultEnabled: false,
   networkVaultPath: '',
+  networkVaultUncPath: '',
   autoSyncIntervalMinutes: 5,
   maxSnapshotsPerAccount: 5,
   saveDownloadsToNetwork: true,
   minimizeToTray: true,
   hardwareAcceleration: true,
   liquidStretchIntensity: 'fluid',
+  matchAccountSurface: true,
+  reduceTransparency: false,
+  sidebarCollapsed: false,
   openExternalLinksInBrowser: true,
   zaloExecutablePath: '',
   directNetworkZalo: false
 };
 
+/** 3: WhatsApp accounts opened by an earlier version moved from the website to the app. */
+const SCHEMA_VERSION = 3;
+
 export const CONFIG_FILE_NAME = 'sage-social-config.json';
+/** Written by the app while it was still called Prism Social. Read once, never modified. */
+export const LEGACY_CONFIG_FILE_NAME = 'prism-social-config.json';
+
+async function readConfigFile(dataDir: string): Promise<Partial<PersistedAppConfig> | null> {
+  try {
+    return JSON.parse(await fs.readFile(path.join(dataDir, CONFIG_FILE_NAME), 'utf8'));
+  } catch {
+    // Not there yet (or unreadable): fall back to the Prism Social config in the same folder.
+  }
+  try {
+    const legacy = JSON.parse(
+      await fs.readFile(path.join(dataDir, LEGACY_CONFIG_FILE_NAME), 'utf8')
+    ) as Partial<PersistedAppConfig>;
+    // Prism Social always synced to its vault path; there was no on/off switch.
+    const networkVaultPath = legacy.settings?.networkVaultPath || '';
+    return {
+      ...legacy,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        ...(legacy.settings || {}),
+        networkVaultEnabled: Boolean(networkVaultPath)
+      }
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Only `web` accounts choose their own address, and only an ordinary web address. */
+function siteUrlFor(platform: PlatformId, input?: string): string | undefined {
+  if (platform !== 'web') return undefined;
+  const url = normalizeSiteUrl(input ?? '');
+  if (!url) throw new Error('Địa chỉ trang web chưa đúng.');
+  return url;
+}
+
+function assertAppIsFree(accounts: SocialAccount[], variantId: string, accountId?: string): void {
+  const other = accountUsingApp(accounts, variantId, accountId);
+  if (!other) return;
+  const { name } = DESKTOP_APPS[variantId];
+  throw new Error(
+    `Ứng dụng ${name} chỉ đăng nhập được một tài khoản trên mỗi máy, và ${other.name} đang dùng. Hãy chọn kiểu mở khác.`
+  );
+}
 
 export class AppStore {
   private configPath: string;
@@ -48,7 +105,7 @@ export class AppStore {
     this.configPath = path.join(userDataDir, CONFIG_FILE_NAME);
     this.chromiumVersion = chromiumVersion;
     this.state = {
-      schemaVersion: 2,
+      schemaVersion: SCHEMA_VERSION,
       accounts: [],
       settings: { ...DEFAULT_SETTINGS },
       activePlatform: 'zalo',
@@ -65,14 +122,21 @@ export class AppStore {
   }
 
   async load(): Promise<void> {
-    try {
-      const raw = await fs.readFile(this.configPath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<PersistedAppConfig>;
-      this.applyParsedConfig(parsed);
-      if (this.normalizeAccounts()) {
-        await this.persist();
+    const hadConfig = await fs.access(this.configPath).then(
+      () => true,
+      () => false
+    );
+    const parsed = await readConfigFile(path.dirname(this.configPath));
+    if (!parsed) {
+      if (hadConfig) {
+        // Keep the unreadable file: it may still be recoverable by hand.
+        await fs.copyFile(this.configPath, `${this.configPath}.${Date.now()}.bak`).catch(() => {});
       }
-    } catch {
+      await this.persist();
+      return;
+    }
+    this.applyParsedConfig(parsed);
+    if (this.normalizeAccounts() || !hadConfig) {
       await this.persist();
     }
   }
@@ -94,16 +158,12 @@ export class AppStore {
     let adoptedExistingAccounts = 0;
 
     if (options?.adoptExistingIfPresent && this.state.accounts.length === 0) {
-      try {
-        const raw = await fs.readFile(nextConfigPath, 'utf8');
-        const parsed = JSON.parse(raw) as Partial<PersistedAppConfig>;
-        if (Array.isArray(parsed.accounts) && parsed.accounts.length > 0) {
-          this.applyParsedConfig(parsed);
-          this.normalizeAccounts();
-          adoptedExistingAccounts = this.state.accounts.length;
-        }
-      } catch {
-        // Fresh directory — persist current state cleanly below
+      // A fresh directory has no config: the current state is persisted below.
+      const parsed = await readConfigFile(newUserDataDir);
+      if (parsed && Array.isArray(parsed.accounts) && parsed.accounts.length > 0) {
+        this.applyParsedConfig(parsed);
+        this.normalizeAccounts();
+        adoptedExistingAccounts = this.state.accounts.length;
       }
     }
 
@@ -120,7 +180,7 @@ export class AppStore {
 
   private applyParsedConfig(parsed: Partial<PersistedAppConfig>): void {
     this.state = {
-      schemaVersion: 2,
+      schemaVersion: parsed.schemaVersion ?? 2,
       accounts: Array.isArray(parsed.accounts) ? parsed.accounts : [],
       settings: {
         ...DEFAULT_SETTINGS,
@@ -148,6 +208,21 @@ export class AppStore {
       }
     }
     return mutated;
+  }
+
+  /**
+   * Runs once after the update that brought real apps: the first WhatsApp account, until then a
+   * web page, opens in the installed app. Returns that account.
+   */
+  async moveWhatsAppToApp(appInstalled: boolean): Promise<SocialAccount | null> {
+    if (this.state.schemaVersion >= SCHEMA_VERSION) return null;
+    this.state.schemaVersion = SCHEMA_VERSION;
+    const account = appInstalled
+      ? this.state.accounts.find((a) => a.platform === 'whatsapp' && a.variantId === 'wa-web')
+      : undefined;
+    if (account) account.variantId = 'wa-app';
+    await this.persist();
+    return account ?? null;
   }
 
   getAccounts(): SocialAccount[] {
@@ -184,6 +259,8 @@ export class AppStore {
 
   async createAccount(input: CreateAccountInput): Promise<SocialAccount> {
     const platformDef = PLATFORMS[input.platform];
+    const variantId = input.variantId || platformDef.variants[0].id;
+    assertAppIsFree(this.state.accounts, variantId);
     const existingForPlatform = this.state.accounts.filter((a) => a.platform === input.platform);
     const defaultName = `${platformDef.name} ${existingForPlatform.length + 1}`;
     const accentColor =
@@ -196,7 +273,8 @@ export class AppStore {
       id: `${input.platform}_${crypto.randomUUID().slice(0, 8)}`,
       platform: input.platform,
       name: (input.name || defaultName).trim() || defaultName,
-      variantId: input.variantId || platformDef.variants[0].id,
+      variantId,
+      customUrl: siteUrlFor(input.platform, input.customUrl),
       accentColor,
       keepAlive: input.keepAlive ?? platformDef.keepAliveDefault,
       zoomFactor: 1,
@@ -219,8 +297,13 @@ export class AppStore {
     const imported: SocialAccount[] = [];
     for (const incoming of accounts) {
       if (this.getAccountById(incoming.id)) continue;
+      // The other PC's WhatsApp or LINE account may meet one that already uses the app here.
+      const variantId = accountUsingApp(this.state.accounts, incoming.variantId)
+        ? PLATFORMS[incoming.platform].variants.find((v) => !DESKTOP_APPS[v.id])!.id
+        : incoming.variantId;
       const sanitized: SocialAccount = {
         ...incoming,
+        variantId,
         fingerprint: incoming.fingerprint?.userAgent
           ? incoming.fingerprint
           : createAccountFingerprint(this.chromiumVersion),
@@ -240,12 +323,16 @@ export class AppStore {
   async updateAccount(input: UpdateAccountInput): Promise<SocialAccount | null> {
     const account = this.getAccountById(input.id);
     if (!account) return null;
+    if (input.variantId) assertAppIsFree(this.state.accounts, input.variantId, account.id);
 
     if (typeof input.name === 'string' && input.name.trim()) {
       account.name = input.name.trim();
     }
     if (typeof input.variantId === 'string') {
       account.variantId = input.variantId;
+    }
+    if (typeof input.customUrl === 'string') {
+      account.customUrl = siteUrlFor(account.platform, input.customUrl);
     }
     if (typeof input.accentColor === 'string') {
       account.accentColor = input.accentColor;
@@ -277,6 +364,18 @@ export class AppStore {
     if (!account) return;
     account.vaultRevision = revision;
     account.lastSyncedAt = syncedAt;
+    await this.persist();
+  }
+
+  async setAccountAvatar(
+    accountId: string,
+    avatar: string | undefined,
+    avatarKey: string | undefined
+  ): Promise<void> {
+    const account = this.getAccountById(accountId);
+    if (!account) return;
+    account.avatar = avatar;
+    account.avatarKey = avatarKey;
     await this.persist();
   }
 

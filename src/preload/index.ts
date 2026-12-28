@@ -12,9 +12,15 @@ import type {
   NetworkDriveOption,
   NetworkGateState,
   PlatformId,
+  ResolvedTheme,
+  BrowserSignInState,
   ScreenPickerRequest,
   SocialAccount,
   StorageSetupState,
+  TransferDirection,
+  TransferPlan,
+  TransferProgress,
+  TransferResult,
   UpdateAccountInput,
   VaultSnapshotInfo,
   VaultStatusSummary,
@@ -57,6 +63,13 @@ export interface SageApi {
   setNetworkVaultEnabled: (enabled: boolean, vaultPath?: string) => Promise<VaultStatusSummary>;
   setNetworkVaultPath: (vaultPath: string) => Promise<VaultStatusSummary>;
   reconnectNetwork: () => Promise<NetworkGateState>;
+  workWithoutNetwork: () => Promise<NetworkGateState>;
+  // Move all data between the Network Drive and this PC
+  planTransfer: (direction: TransferDirection, networkPath?: string) => Promise<TransferPlan>;
+  startTransfer: (direction: TransferDirection, networkPath?: string) => Promise<TransferResult>;
+  cancelTransfer: () => Promise<void>;
+  onTransferProgress: (cb: (progress: TransferProgress) => void) => () => void;
+  onSystemTheme: (cb: (theme: ResolvedTheme) => void) => () => void;
   syncAccountNow: (accountId: string) => Promise<{ success: boolean; error?: string }>;
   syncAllNow: () => Promise<VaultStatusSummary>;
   listAccountSnapshots: (accountId: string) => Promise<VaultSnapshotInfo[]>;
@@ -68,9 +81,20 @@ export interface SageApi {
     requestId: string,
     selection: { sourceId: string; withAudio: boolean } | null
   ) => Promise<void>;
-  // Native Zalo PC App controls
-  toggleNativeZaloDetach: (accountId: string) => Promise<boolean>;
-  restartNativeZalo: (accountId: string) => Promise<void>;
+  // Windows apps inside the window: Zalo PC, WhatsApp, Telegram and LINE
+  toggleAppDetach: (accountId: string) => Promise<boolean>;
+  restartApp: (accountId: string) => Promise<void>;
+  /** Which apps are installed on this PC, by variant. */
+  detectDesktopApps: () => Promise<Record<string, boolean>>;
+  /** Opens the app's official download page in the browser. */
+  openAppDownload: (variantId: string) => Promise<void>;
+  /** Asks for a picture on this PC. Resolves to false when nothing was picked. */
+  chooseAvatar: (accountId: string) => Promise<boolean>;
+  clearAvatar: (accountId: string) => Promise<void>;
+  /** Opens Chrome or Edge to sign this account in; progress comes with `onBrowserSignIn`. */
+  startBrowserSignIn: (accountId: string) => Promise<void>;
+  finishBrowserSignIn: () => Promise<void>;
+  cancelBrowserSignIn: () => Promise<void>;
   closeExternalStandaloneZalo: () => Promise<number>;
   resetNativeZaloProfile: (accountId: string) => Promise<void>;
   browseZaloExecutable: () => Promise<string | null>;
@@ -87,6 +111,8 @@ export interface SageApi {
   onScreenPickerRequest: (cb: (req: ScreenPickerRequest) => void) => () => void;
   onShutdownSyncProgress: (cb: (message: string) => void) => () => void;
   onShortcut: (cb: (action: AppShortcutAction) => void) => () => void;
+  onSelectAccount: (cb: (accountId: string) => void) => () => void;
+  onBrowserSignIn: (cb: (state: BrowserSignInState | null) => void) => () => void;
   onToast: (cb: (toast: { kind: 'info' | 'success' | 'warning'; text: string }) => void) => () => void;
 }
 
@@ -124,6 +150,14 @@ const sageApi: SageApi = {
     ipcRenderer.invoke('sage:set-network-vault-enabled', enabled, vaultPath),
   setNetworkVaultPath: (vaultPath) => ipcRenderer.invoke('sage:set-vault-path', vaultPath),
   reconnectNetwork: () => ipcRenderer.invoke('sage:reconnect-network'),
+  workWithoutNetwork: () => ipcRenderer.invoke('sage:work-without-network'),
+  planTransfer: (direction, networkPath) =>
+    ipcRenderer.invoke('sage:transfer-plan', direction, networkPath),
+  startTransfer: (direction, networkPath) =>
+    ipcRenderer.invoke('sage:transfer-start', direction, networkPath),
+  cancelTransfer: () => ipcRenderer.invoke('sage:transfer-cancel'),
+  onTransferProgress: (cb) => subscribe('sage:event-transfer', cb),
+  onSystemTheme: (cb) => subscribe('sage:event-system-theme', cb),
   syncAccountNow: (accountId) => ipcRenderer.invoke('sage:sync-account', accountId),
   syncAllNow: () => ipcRenderer.invoke('sage:sync-all'),
   listAccountSnapshots: (accountId) => ipcRenderer.invoke('sage:list-snapshots', accountId),
@@ -133,10 +167,15 @@ const sageApi: SageApi = {
   openVaultFolder: (subPath) => ipcRenderer.invoke('sage:open-vault-folder', subPath),
   resolveScreenPicker: (requestId, selection) =>
     ipcRenderer.invoke('sage:resolve-screen-picker', requestId, selection),
-  toggleNativeZaloDetach: (accountId) =>
-    ipcRenderer.invoke('sage:native-zalo-toggle-detach', accountId),
-  restartNativeZalo: (accountId) =>
-    ipcRenderer.invoke('sage:native-zalo-restart', accountId),
+  toggleAppDetach: (accountId) => ipcRenderer.invoke('sage:app-toggle-detach', accountId),
+  restartApp: (accountId) => ipcRenderer.invoke('sage:app-restart', accountId),
+  detectDesktopApps: () => ipcRenderer.invoke('sage:detect-desktop-apps'),
+  openAppDownload: (variantId) => ipcRenderer.invoke('sage:open-app-download', variantId),
+  chooseAvatar: (accountId) => ipcRenderer.invoke('sage:choose-avatar', accountId),
+  clearAvatar: (accountId) => ipcRenderer.invoke('sage:clear-avatar', accountId),
+  startBrowserSignIn: (accountId) => ipcRenderer.invoke('sage:browser-sign-in', accountId),
+  finishBrowserSignIn: () => ipcRenderer.invoke('sage:browser-sign-in-finish'),
+  cancelBrowserSignIn: () => ipcRenderer.invoke('sage:browser-sign-in-cancel'),
   closeExternalStandaloneZalo: () =>
     ipcRenderer.invoke('sage:native-zalo-close-external'),
   resetNativeZaloProfile: (accountId) =>
@@ -154,6 +193,8 @@ const sageApi: SageApi = {
   onScreenPickerRequest: (cb) => subscribe('sage:event-screen-picker', cb),
   onShutdownSyncProgress: (cb) => subscribe('sage:event-shutdown-progress', cb),
   onShortcut: (cb) => subscribe('sage:event-shortcut', cb),
+  onSelectAccount: (cb) => subscribe('sage:event-select-account', cb),
+  onBrowserSignIn: (cb) => subscribe('sage:event-browser-sign-in', cb),
   onToast: (cb) => subscribe('sage:event-toast', cb)
 };
 

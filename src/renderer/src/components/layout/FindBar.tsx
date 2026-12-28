@@ -22,32 +22,19 @@ export const FindBar: React.FC<FindBarProps> = ({
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    inputRef.current?.focus();
     inputRef.current?.select();
   }, []);
 
   return (
-    <div
-      className="liquid-glass-strong no-drag"
-      style={{
-        position: 'absolute',
-        top: 0,
-        left: 0,
-        right: 0,
-        height: 44,
-        zIndex: 40,
-        display: 'flex',
-        alignItems: 'center',
-        gap: 8,
-        padding: '0 12px',
-        borderRadius: 14
-      }}
-    >
-      <Search size={14} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+    <div className="findbar" role="search">
+      <Search size={14} />
       <input
         ref={inputRef}
+        autoFocus
         type="text"
         value={query}
+        aria-label="Tìm trong trang"
+        placeholder="Tìm trong trang"
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter') {
@@ -58,36 +45,20 @@ export const FindBar: React.FC<FindBarProps> = ({
             onClose();
           }
         }}
-        placeholder="Tìm trong trang..."
-        style={{
-          flex: 1,
-          border: 'none',
-          background: 'transparent',
-          color: 'var(--text-primary)',
-          fontSize: 13,
-          outline: 'none'
-        }}
       />
       {query && (
-        <span
-          style={{
-            fontSize: 11.5,
-            fontFamily: 'var(--font-mono)',
-            color: 'var(--text-muted)',
-            paddingRight: 4
-          }}
-        >
-          {result.matches > 0 ? `${result.activeMatchOrdinal}/${result.matches}` : '0/0'}
+        <span className="findbar-count">
+          {result.matches > 0 ? `${result.activeMatchOrdinal}/${result.matches}` : 'Không có'}
         </span>
       )}
-      <button type="button" className="glass-icon-btn" style={{ width: 26, height: 26 }} onClick={onPrev}>
-        <ChevronUp size={14} />
+      <button type="button" className="icon-btn" aria-label="Kết quả trước" onClick={onPrev}>
+        <ChevronUp size={16} />
       </button>
-      <button type="button" className="glass-icon-btn" style={{ width: 26, height: 26 }} onClick={onNext}>
-        <ChevronDown size={14} />
+      <button type="button" className="icon-btn" aria-label="Kết quả sau" onClick={onNext}>
+        <ChevronDown size={16} />
       </button>
-      <button type="button" className="glass-icon-btn" style={{ width: 26, height: 26 }} onClick={onClose}>
-        <X size={14} />
+      <button type="button" className="icon-btn" aria-label="Đóng tìm kiếm" onClick={onClose}>
+        <X size={15} />
       </button>
     </div>
   );

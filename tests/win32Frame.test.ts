@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { computeEmbeddedChildFrame } from '../src/main/services/win32Window';
+import { computeEmbeddedChildFrame, placeInStage } from '../src/main/services/win32Window';
 
 describe('computeEmbeddedChildFrame', () => {
   it('aligns visible DWM frame flush inside stage with zero top overlap at 100% DPI', () => {
@@ -28,5 +28,26 @@ describe('computeEmbeddedChildFrame', () => {
     expect(frame.y).toBe(98);
     expect(frame.width - 16).toBe(1640);
     expect(frame.height - 8).toBe(910);
+  });
+});
+
+describe('placeInStage', () => {
+  const stage = { x: 305, y: 75, width: 1460, height: 1015 };
+
+  it('fills the stage with a window that accepts its size', () => {
+    expect(placeInStage(stage, null)).toEqual(stage);
+  });
+
+  it('centres a window that keeps its own size', () => {
+    expect(placeInStage(stage, { width: 528, height: 807 })).toEqual({
+      x: 305 + 466,
+      y: 75 + 104,
+      width: 528,
+      height: 807
+    });
+  });
+
+  it('never places the window outside the stage', () => {
+    expect(placeInStage(stage, { width: 528, height: 1200 })).toMatchObject({ y: 75, height: 1015 });
   });
 });

@@ -1,13 +1,14 @@
 {
   "name": "sage-social",
-  "version": "1.0.0",
-  "description": "Multi-account Liquid Glass desktop workspace for Zalo, Facebook, Instagram, LinkedIn, and Telegram with isolated sessions, flexible C:/D: storage selection, and optional Network Drive Vault.",
+  "version": "1.2.1",
+  "description": "Multi-account Liquid Glass desktop workspace for Zalo, Facebook, Instagram, LinkedIn, Telegram, WhatsApp, LINE, X, TikTok, Threads, Discord and any website, with isolated sessions, flexible C:/D: storage selection, and optional Network Drive Vault.",
   "main": "./out/main/index.js",
   "author": "Sage Social",
   "license": "MIT",
   "scripts": {
     "dev": "electron-vite dev",
     "build:rust": "node scripts/build-rust.cjs",
+    "build:app-host": "node scripts/build-app-host.mjs",
     "build": "electron-vite build",
     "preview": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",

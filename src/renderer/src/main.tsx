@@ -4,6 +4,8 @@ import { MotionConfig } from 'motion/react';
 import App from './App';
 import './styles/tokens.css';
 import './styles/glass.css';
+import './styles/shell.css';
+import './styles/controls.css';
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

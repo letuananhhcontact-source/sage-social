@@ -1,32 +1,56 @@
+import fs from 'node:fs';
 import path from 'node:path';
-import { app, BrowserWindow, Menu, nativeImage, nativeTheme, Tray } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  Menu,
+  nativeImage,
+  nativeTheme,
+  powerMonitor,
+  Tray
+} from 'electron';
+import { accountKind, isSyncedAccount } from '@shared/platforms';
 import type {
   ConfigureStorageInput,
   ConfigureStorageResult,
   LocalDriveOption,
   NetworkDriveOption,
   NetworkGateState,
+  NetworkLinkInfo,
+  NetworkLinkState,
   ScreenPickerRequest,
   StorageSetupState,
   VaultStatusSummary
 } from '@shared/types';
 import { registerIpcHandlers } from './ipc';
 import { AppStore } from './services/appStore';
+import { AvatarService } from './services/avatarService';
+import { BrowserSignIn } from './services/browserSignIn';
+import { DesktopAppManager } from './services/desktopAppManager';
+import { detectDesktopApps } from './services/desktopApps';
 import { NativeZaloManager } from './services/nativeZaloManager';
 import {
   detectLocalStorageDrives,
   detectWindowsNetworkDrives,
-  suggestDefaultVaultPath
+  probePathAccess,
+  suggestDefaultVaultPath,
+  toUncPath,
+  type PathAccessResult
 } from './services/networkDrive';
+import { NetworkHealthMonitor } from './services/networkHealth';
 import { NetworkVaultService } from './services/networkVault';
 import { SessionManager } from './services/sessionManager';
 import {
+  findLegacyPrismData,
   getBootstrapConfigPath,
+  isDataFolderInUse,
   isStoragePathAccessibleSync,
   readStorageBootstrapSync,
   validateStorageTargetPath,
   writeStorageBootstrap
 } from './services/storageBootstrap';
+import { freeBytesAt } from './services/dataTransfer';
+import { StorageModeSwitcher } from './services/storageMode';
 import { resolveAccountPreloadPath, ViewManager } from './services/viewManager';
 
 // Read lightweight storage bootstrap pointer BEFORE app.whenReady() so Electron's own
@@ -37,6 +61,8 @@ const bootstrapConfigPath = getBootstrapConfigPath(app.getPath('appData'));
 let bootStorageConfigured = false;
 let bootStorageMissingReason = '';
 let activeDataRoot = app.getPath('userData');
+let finishMoveFrom = '';
+let startupWarning = '';
 
 (function applyInitialStorageBootstrap(): void {
   const boot = readStorageBootstrapSync(bootstrapConfigPath);
@@ -48,6 +74,7 @@ let activeDataRoot = app.getPath('userData');
     app.setPath('userData', boot.dataStoragePath);
     app.setPath('sessionData', boot.dataStoragePath);
     activeDataRoot = boot.dataStoragePath;
+    finishMoveFrom = boot.finishMoveFrom || '';
     bootStorageConfigured = true;
   } else {
     bootStorageConfigured = false;
@@ -69,7 +96,11 @@ if (process.platform === 'win32') {
 // Facebook Stories/Reels and WebM/MP4 playback. Standard D3D11 + MediaFoundationAudioDecoder
 // decodes H.264, HEVC, AAC, VP9, AV1, and Opus cleanly in both <video> and DASH/MSE.
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
-app.commandLine.appendSwitch('enable-features', 'PlatformHEVCDecoderSupport');
+// Overlay scrollbars: thin, over the page, only while scrolling.
+app.commandLine.appendSwitch(
+  'enable-features',
+  'PlatformHEVCDecoderSupport,FluentScrollbar,FluentOverlayScrollbar'
+);
 app.commandLine.appendSwitch('ignore-gpu-blocklist');
 
 // Single-instance lock prevents two copies from colliding on the same Zalo profiles
@@ -82,13 +113,15 @@ let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
 let autoSyncTimer: NodeJS.Timeout | null = null;
-let healthTimer: NodeJS.Timeout | null = null;
 let startupRetryTimer: NodeJS.Timeout | null = null;
 let hasEnteredWorkspace = false;
 let networkCheckInFlight = false;
-let healthCheckInFlight = false;
 let syncAllInFlight: Promise<VaultStatusSummary> | null = null;
-let consecutiveHealthFailures = 0;
+let catchUpTimer: NodeJS.Timeout | null = null;
+let lastLockHeartbeatAt = 0;
+let usingUncPath = false;
+let transferActive = false;
+let storageMode: StorageModeSwitcher;
 
 const pendingScreenPickers = new Map<
   string,
@@ -112,6 +145,9 @@ let vault: NetworkVaultService;
 let sessionManager: SessionManager;
 let viewManager: ViewManager;
 let nativeZaloManager: NativeZaloManager;
+let desktopApps: DesktopAppManager;
+let browserSignIn: BrowserSignIn;
+let avatarService: AvatarService;
 
 let cachedLocalDrives: LocalDriveOption[] = [];
 let cachedDrives: NetworkDriveOption[] = [];
@@ -156,12 +192,15 @@ function isNetworkVaultActive(): boolean {
 
 function syncBlockedState(): void {
   const blocked =
-    storageSetup.required || (isNetworkVaultActive() && networkGate.mode !== 'connected');
+    storageSetup.required ||
+    transferActive ||
+    (isNetworkVaultActive() && networkGate.mode !== 'connected');
   if (blocked) {
     clearAllPendingScreenPickers();
   }
   viewManager?.setNetworkBlocked(blocked);
   nativeZaloManager?.setNetworkBlocked(blocked);
+  desktopApps?.setNetworkBlocked(blocked);
 }
 
 function pushStorageSetup(next: StorageSetupState): void {
@@ -189,11 +228,175 @@ function stopNetworkBackgroundTimers(): void {
     clearInterval(autoSyncTimer);
     autoSyncTimer = null;
   }
-  if (healthTimer) {
-    clearInterval(healthTimer);
-    healthTimer = null;
+  if (catchUpTimer) {
+    clearTimeout(catchUpTimer);
+    catchUpTimer = null;
   }
-  consecutiveHealthFailures = 0;
+  networkHealth.stop();
+}
+
+/**
+ * Checks the Network Drive by its configured path, then by the \\server\share path behind the drive
+ * letter. Windows often drops the letter after sleep or a server restart while the share itself is
+ * already back, and touching the share also makes Windows restore the letter.
+ */
+async function probeVault(request: {
+  deep: boolean;
+  timeoutMs: number;
+}): Promise<PathAccessResult> {
+  const { networkVaultPath, networkVaultUncPath } = store.getSettings();
+  const useRoot = (root: string, viaUnc: boolean): void => {
+    // Never move the root under a running sync.
+    if (syncAllInFlight || transferActive || vault.getNetworkRoot() === root) return;
+    vault.setNetworkRoot(root);
+    usingUncPath = viaUnc;
+  };
+
+  const primary = await probePathAccess(networkVaultPath, request.timeoutMs, request);
+  if (primary.reachable && primary.writable) {
+    useRoot(networkVaultPath, false);
+    return primary;
+  }
+  if (networkVaultUncPath && networkVaultUncPath !== networkVaultPath) {
+    const direct = await probePathAccess(networkVaultUncPath, request.timeoutMs, request);
+    if (direct.reachable && direct.writable) {
+      useRoot(networkVaultUncPath, true);
+      return direct;
+    }
+  }
+  return primary;
+}
+
+const networkHealth = new NetworkHealthMonitor({
+  probe: probeVault,
+  isBusy: () => Boolean(syncAllInFlight),
+  onChange: (next, previous) => handleLinkChange(next, previous),
+  onHealthyTick: () => {
+    if (Date.now() - lastLockHeartbeatAt < 60_000) return;
+    lastLockHeartbeatAt = Date.now();
+    void refreshProfileLocks();
+  }
+});
+
+async function refreshProfileLocks(): Promise<void> {
+  const openIds = new Set([
+    ...viewManager.getMountedAccountIds(),
+    ...nativeZaloManager.getRunningAccountIds()
+  ]);
+  for (const id of openIds) {
+    await vault.acquireProfileLock(id).catch(() => {});
+  }
+}
+
+function currentLink(): NetworkLinkInfo {
+  return { ...networkHealth.getInfo(), viaUnc: usingUncPath || undefined };
+}
+
+function isNetworkUsable(): boolean {
+  return (
+    isNetworkVaultActive() &&
+    networkGate.mode === 'connected' &&
+    Boolean(vault.getNetworkRoot()) &&
+    networkHealth.isRunning() &&
+    networkHealth.getState() !== 'offline'
+  );
+}
+
+function pushVaultStatus(next: VaultStatusSummary): void {
+  vaultStatus = { ...next, link: isNetworkVaultActive() ? currentLink() : undefined };
+  sendToRenderer('sage:event-vault-status', vaultStatus);
+}
+
+/**
+ * Accounts run from their local copy, so losing the share while working never hides them.
+ * They keep running, and everything is synced once the share answers again.
+ */
+function handleLinkChange(next: NetworkLinkInfo, previous: NetworkLinkState): void {
+  if (!isNetworkVaultActive() || isQuitting) return;
+  const netPath = store.getSettings().networkVaultPath;
+
+  if (next.state === 'offline') {
+    pushVaultStatus({
+      ...vaultStatus,
+      reachable: false,
+      state: 'offline',
+      message:
+        'Ổ Network đang mất kết nối. Tài khoản vẫn dùng được, dữ liệu sẽ tự đồng bộ khi có mạng lại.'
+    });
+    if (previous === 'offline') return;
+    viewManager?.setAllSyncState('offline');
+    // The exception: Zalo reading its database straight off the share cannot go on without it.
+    if (store.getSettings().directNetworkZalo && nativeZaloManager.getRunningAccountIds().length) {
+      pushNetworkGate({
+        mode: 'disconnected',
+        networkPath: netPath,
+        reason: next.reason || `Mất kết nối đến ổ đĩa Network (${netPath})`,
+        retrying: true,
+        disconnectedAt: new Date().toISOString(),
+        lastCheckedAt: new Date().toISOString(),
+        detectedDrives: cachedDrives
+      });
+    }
+    return;
+  }
+
+  if (next.state === 'unstable') {
+    pushVaultStatus(vaultStatus);
+    return;
+  }
+
+  pushVaultStatus({
+    ...vaultStatus,
+    enabled: true,
+    configured: true,
+    networkPath: netPath,
+    reachable: true,
+    state: 'synced',
+    message: `Đã kết nối ổ đĩa Network (${netPath})`
+  });
+  if (previous !== 'offline') return;
+
+  viewManager?.setAllSyncState('synced');
+  sendToRenderer('sage:event-toast', {
+    kind: 'success',
+    text: 'Đã kết nối lại ổ Network, đang đồng bộ phần còn thiếu'
+  });
+  if (networkGate.mode !== 'connected') void enterOrResumeWorkspace(false);
+  scheduleCatchUpSync(1_500);
+}
+
+/** Uploads downloads and account changes that piled up while the share was away. */
+function scheduleCatchUpSync(delayMs: number): void {
+  if (catchUpTimer) clearTimeout(catchUpTimer);
+  catchUpTimer = setTimeout(async () => {
+    catchUpTimer = null;
+    if (isQuitting || transferActive || !isNetworkUsable()) return;
+    await vault.ensureVaultInitialized().catch(() => false);
+    const moved = await vault.flushQueuedDownloadsToNetwork().catch(() => 0);
+    if (moved > 0) {
+      sendToRenderer('sage:event-toast', {
+        kind: 'success',
+        text: `Đã chuyển ${moved} tệp tải xuống đang chờ lên ổ Network`
+      });
+    }
+    await syncAllAccounts().catch(() => {});
+  }, delayMs);
+}
+
+/** Remembers the \\server\share path behind the drive letter while Windows still knows it. */
+async function rememberUncPath(drives: NetworkDriveOption[]): Promise<void> {
+  const { networkVaultPath, networkVaultUncPath } = store.getSettings();
+  if (!networkVaultPath) return;
+  for (const drive of drives) {
+    const unc = toUncPath(networkVaultPath, drive.root, drive.displayRoot);
+    if (unc && unc !== networkVaultUncPath) {
+      sendToRenderer(
+        'sage:event-settings',
+        await store.updateSettings({ networkVaultUncPath: unc })
+      );
+      return;
+    }
+  }
 }
 
 function ensureStartupRetryLoop(): void {
@@ -231,42 +434,10 @@ function buildLocalModeVaultStatus(): VaultStatusSummary {
   };
 }
 
-function enterMidSessionDisconnected(reason?: string): void {
-  if (!isNetworkVaultActive()) {
-    return;
-  }
-  if (networkGate.mode === 'disconnected' || networkGate.mode === 'startup-blocked') {
-    return;
-  }
-  const netPath = vault.getNetworkRoot();
-  const msg =
-    reason ||
-    `Mất kết nối đến ổ đĩa Network (${netPath || 'chưa cấu hình'}). Vui lòng kiểm tra kết nối mạng và bấm Reconnect.`;
-
-  vaultStatus = {
-    ...vaultStatus,
-    enabled: true,
-    configured: Boolean(netPath),
-    networkPath: netPath,
-    reachable: false,
-    state: netPath ? 'offline' : 'unconfigured',
-    message: msg
-  };
-  viewManager?.setAllSyncState(netPath ? 'offline' : 'unconfigured');
-  sendToRenderer('sage:event-vault-status', vaultStatus);
-
-  pushNetworkGate({
-    mode: 'disconnected',
-    networkPath: netPath,
-    reason: msg,
-    retrying: false,
-    disconnectedAt: new Date().toISOString(),
-    lastCheckedAt: new Date().toISOString(),
-    detectedDrives: cachedDrives
-  });
-}
-
-async function enterOrResumeWorkspace(notifyReconnect = false): Promise<void> {
+async function enterOrResumeWorkspace(
+  notifyReconnect = false,
+  options: { networkDown?: boolean } = {}
+): Promise<void> {
   stopStartupRetryTimer();
   const firstEntry = !hasEnteredWorkspace;
   hasEnteredWorkspace = true;
@@ -282,7 +453,11 @@ async function enterOrResumeWorkspace(notifyReconnect = false): Promise<void> {
   });
 
   if (netEnabled) {
-    await vault.ensureVaultInitialized().catch(() => {});
+    if (!options.networkDown) await vault.ensureVaultInitialized().catch(() => false);
+    networkHealth.start(options.networkDown ? 'offline' : 'online');
+    scheduleBackgroundSync();
+    pushVaultStatus(vaultStatus);
+    if (!options.networkDown) scheduleCatchUpSync(60_000);
   }
 
   const activeId = store.getActiveAccountId();
@@ -291,17 +466,11 @@ async function enterOrResumeWorkspace(notifyReconnect = false): Promise<void> {
       await activateSelectedAccount(activeId);
     }
     viewManager.warmKeepAliveAccounts().catch(() => {});
-    if (netEnabled) {
-      scheduleBackgroundSync();
-      startNetworkHealthWatcher();
-    }
   } else {
     if (activeId) {
       await activateSelectedAccount(activeId);
     }
     if (netEnabled) {
-      scheduleBackgroundSync();
-      startNetworkHealthWatcher();
       if (notifyReconnect) {
         sendToRenderer('sage:event-toast', {
           kind: 'success',
@@ -320,8 +489,7 @@ async function verifyOrReconnectNetwork(refreshDrives = true): Promise<NetworkGa
   if (!isNetworkVaultActive()) {
     stopNetworkBackgroundTimers();
     vault.setNetworkRoot('');
-    vaultStatus = buildLocalModeVaultStatus();
-    sendToRenderer('sage:event-vault-status', vaultStatus);
+    pushVaultStatus(buildLocalModeVaultStatus());
     if (!storageSetup.required) {
       await enterOrResumeWorkspace(false);
     } else {
@@ -333,6 +501,13 @@ async function verifyOrReconnectNetwork(refreshDrives = true): Promise<NetworkGa
         detectedDrives: cachedDrives
       });
     }
+    return networkGate;
+  }
+
+  // Already working: the monitor owns the connection, the user just asks for a check right now.
+  if (hasEnteredWorkspace && networkGate.mode === 'connected' && networkHealth.isRunning()) {
+    if (refreshDrives) void refreshNetworkDrives();
+    await networkHealth.checkNow();
     return networkGate;
   }
 
@@ -350,17 +525,7 @@ async function verifyOrReconnectNetwork(refreshDrives = true): Promise<NetworkGa
     }
 
     if (refreshDrives || cachedDrives.length === 0) {
-      void detectWindowsNetworkDrives()
-        .then((drives) => {
-          cachedDrives = drives;
-          vaultStatus = { ...vaultStatus, detectedDrives: drives };
-          sendToRenderer('sage:event-vault-status', vaultStatus);
-          if (networkGate.mode !== 'connected') {
-            networkGate = { ...networkGate, detectedDrives: drives };
-            sendToRenderer('sage:event-network-gate', networkGate);
-          }
-        })
-        .catch(() => {});
+      void refreshNetworkDrives();
     }
 
     const nowIso = new Date().toISOString();
@@ -368,7 +533,7 @@ async function verifyOrReconnectNetwork(refreshDrives = true): Promise<NetworkGa
     if (!netPath) {
       const msg =
         'Ổ đĩa Network đang được bật nhưng chưa chọn thư mục Vault. Hãy chọn ổ đĩa Network hoặc tắt tùy chọn này để dùng lưu cục bộ.';
-      vaultStatus = {
+      pushVaultStatus({
         enabled: true,
         configured: false,
         networkPath: '',
@@ -378,8 +543,7 @@ async function verifyOrReconnectNetwork(refreshDrives = true): Promise<NetworkGa
         pendingAccounts: Array.from(pendingSyncAccounts),
         detectedDrives: cachedDrives,
         message: msg
-      };
-      sendToRenderer('sage:event-vault-status', vaultStatus);
+      });
 
       pushNetworkGate({
         mode: hasEnteredWorkspace ? 'disconnected' : 'startup-blocked',
@@ -396,10 +560,10 @@ async function verifyOrReconnectNetwork(refreshDrives = true): Promise<NetworkGa
       return networkGate;
     }
 
-    const access = await vault.isReachable(2000);
+    const access = await probeVault({ deep: true, timeoutMs: 6_000 });
     if (access.reachable && access.writable) {
       const wasBlocked = networkGate.mode !== 'connected';
-      vaultStatus = {
+      pushVaultStatus({
         enabled: true,
         configured: true,
         networkPath: netPath,
@@ -409,14 +573,13 @@ async function verifyOrReconnectNetwork(refreshDrives = true): Promise<NetworkGa
         pendingAccounts: Array.from(pendingSyncAccounts),
         detectedDrives: cachedDrives,
         message: `Đã kết nối ổ đĩa Network (${netPath})`
-      };
-      sendToRenderer('sage:event-vault-status', vaultStatus);
+      });
 
       if (wasBlocked || !hasEnteredWorkspace) {
         await enterOrResumeWorkspace(hasEnteredWorkspace && wasBlocked);
       } else {
         scheduleBackgroundSync();
-        startNetworkHealthWatcher();
+        networkHealth.start('online');
       }
       return networkGate;
     }
@@ -437,7 +600,7 @@ async function verifyOrReconnectNetwork(refreshDrives = true): Promise<NetworkGa
       message: reason
     };
     viewManager?.setAllSyncState('offline');
-    sendToRenderer('sage:event-vault-status', vaultStatus);
+    pushVaultStatus(vaultStatus);
 
     pushNetworkGate({
       mode: hasEnteredWorkspace ? 'disconnected' : 'startup-blocked',
@@ -479,6 +642,22 @@ async function configureStorage(input: ConfigureStorageInput): Promise<Configure
     };
   }
 
+  // This process holds its own data folder open too, so that one is never "in use by another app".
+  const targetInUse =
+    !isSameFsPath(app.getPath('userData'), validation.normalizedPath) &&
+    (await isDataFolderInUse(validation.normalizedPath));
+  if (targetInUse) {
+    return {
+      success: false,
+      dataStoragePath: currentDataDir,
+      migratedFiles: 0,
+      migratedBytes: 0,
+      importedExistingAccounts: 0,
+      error:
+        'Một ứng dụng khác đang mở trên thư mục này. Hãy thoát hẳn Prism Social (chuột phải biểu tượng ở khay hệ thống → Thoát hoàn toàn) rồi thử lại.'
+    };
+  }
+
   const nextNetEnabled =
     typeof input.networkVaultEnabled === 'boolean'
       ? input.networkVaultEnabled
@@ -501,26 +680,42 @@ async function configureStorage(input: ConfigureStorageInput): Promise<Configure
 
   const targetDir = validation.normalizedPath;
   const pathChanged = !wasConfigured || !isSameFsPath(currentDataDir, targetDir);
+  const movesData = wasConfigured && pathChanged && input.migrateExisting !== false;
 
   let migratedFiles = 0;
   let migratedBytes = 0;
 
   try {
+    if (movesData) {
+      const needed = (await vault.measureLocalData(currentDataDir)) + 500 * 1024 * 1024;
+      const free = await freeBytesAt(targetDir);
+      if (free < needed) {
+        const gb = (bytes: number): string => `${(bytes / 1024 ** 3).toFixed(1).replace('.', ',')} GB`;
+        throw new Error(`Ổ đích còn trống ${gb(free)}, cần khoảng ${gb(needed)}.`);
+      }
+    }
     if (wasConfigured && pathChanged) {
+      stopNetworkBackgroundTimers();
+      await syncAllInFlight?.catch(() => {});
       await nativeZaloManager.closeAllActiveInstances();
+      await desktopApps.closeAll();
       await viewManager.destroyAllViewsForShutdown();
       for (const acc of store.getAccounts()) {
         sessionManager.releaseSessionReference(acc.id);
       }
 
-      if (input.migrateExisting !== false) {
+      if (movesData) {
         const mig = await vault.migrateLocalStorageData(currentDataDir, targetDir);
         migratedFiles = mig.copiedFiles;
         migratedBytes = mig.totalBytes;
       }
     }
 
-    await writeStorageBootstrap(bootstrapConfigPath, targetDir);
+    await writeStorageBootstrap(
+      bootstrapConfigPath,
+      targetDir,
+      movesData ? currentDataDir : undefined
+    );
 
     const { adoptedExistingAccounts } = await store.relocate(targetDir, {
       adoptExistingIfPresent: !wasConfigured,
@@ -531,6 +726,20 @@ async function configureStorage(input: ConfigureStorageInput): Promise<Configure
         networkVaultPath: nextNetPath
       }
     });
+
+    if (!isSameFsPath(app.getPath('userData'), targetDir)) {
+      // Chromium reads its data folder and cookie key only at start-up. Going on without a restart
+      // would encrypt new logins with a key that is gone at the next launch.
+      setTimeout(relaunchApp, 1_200);
+      return {
+        success: true,
+        dataStoragePath: targetDir,
+        migratedFiles,
+        migratedBytes,
+        importedExistingAccounts: adoptedExistingAccounts,
+        restarting: true
+      };
+    }
 
     activeDataRoot = targetDir;
     vault.setLocalRoots(
@@ -556,8 +765,7 @@ async function configureStorage(input: ConfigureStorageInput): Promise<Configure
       await verifyOrReconnectNetwork(true);
     } else {
       stopNetworkBackgroundTimers();
-      vaultStatus = buildLocalModeVaultStatus();
-      sendToRenderer('sage:event-vault-status', vaultStatus);
+      pushVaultStatus(buildLocalModeVaultStatus());
       viewManager.setAllSyncState('unconfigured');
       await enterOrResumeWorkspace(false);
     }
@@ -581,17 +789,78 @@ async function configureStorage(input: ConfigureStorageInput): Promise<Configure
   }
 }
 
+/** Runs once after the data folder changed, before any account opens. See `finishMoveFrom`. */
+async function completeLocalMove(): Promise<void> {
+  if (!finishMoveFrom || isSameFsPath(finishMoveFrom, activeDataRoot)) return;
+  try {
+    await vault.finishLocalMove(finishMoveFrom, activeDataRoot);
+  } catch (err) {
+    console.error('[storage] Could not finish moving the data folder', err);
+    startupWarning =
+      'Một số tài khoản có thể phải đăng nhập lại: chưa chép được hết phiên đăng nhập từ thư mục cũ.';
+  }
+  finishMoveFrom = '';
+  // Cleared even after a failure: from here on the new folder holds the newer data, and copying
+  // again at a later start would overwrite it. Antivirus can briefly refuse the write.
+  for (let attempt = 1; attempt <= 6; attempt += 1) {
+    try {
+      await writeStorageBootstrap(bootstrapConfigPath, activeDataRoot);
+      return;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 300 * attempt));
+    }
+  }
+}
+
+/** Leaves without the shutdown sync: nothing is open, and the new process takes over at once. */
+function relaunchApp(): void {
+  isQuitting = true;
+  stopNetworkBackgroundTimers();
+  app.relaunch({
+    execPath: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath,
+    // Electron drops the arguments once execPath is given; a development run needs its app path.
+    args: app.isPackaged ? [] : process.argv.slice(1)
+  });
+  tray?.destroy();
+  app.exit(0);
+}
+
+async function refreshNetworkDrives(): Promise<void> {
+  const drives = await detectWindowsNetworkDrives().catch(() => cachedDrives);
+  cachedDrives = drives;
+  storageSetup = { ...storageSetup, networkDrives: drives };
+  sendToRenderer('sage:event-storage-setup', storageSetup);
+  pushVaultStatus({ ...vaultStatus, detectedDrives: drives });
+  if (networkGate.mode !== 'connected') {
+    networkGate = { ...networkGate, detectedDrives: drives };
+    sendToRenderer('sage:event-network-gate', networkGate);
+  }
+  await rememberUncPath(drives).catch(() => {});
+}
+
+/** Lets the user start with the local copies while the share is down. Syncing resumes by itself. */
+async function workWithoutNetwork(): Promise<NetworkGateState> {
+  if (isNetworkVaultActive() && networkGate.mode === 'startup-blocked') {
+    await enterOrResumeWorkspace(false, { networkDown: true });
+  }
+  return networkGate;
+}
+
 async function setNetworkVaultEnabled(
   enabled: boolean,
   vaultPath?: string
 ): Promise<VaultStatusSummary> {
   const cleanedPath =
     typeof vaultPath === 'string' ? vaultPath.trim() : store.getSettings().networkVaultPath;
+  const pathChanged = cleanedPath !== store.getSettings().networkVaultPath;
   const updated = await store.updateSettings({
     networkVaultEnabled: enabled,
-    networkVaultPath: cleanedPath
+    networkVaultPath: cleanedPath,
+    ...(pathChanged ? { networkVaultUncPath: '' } : {})
   });
   sendToRenderer('sage:event-settings', updated);
+  networkHealth.stop();
+  usingUncPath = false;
 
   if (enabled) {
     vault.setNetworkRoot(updated.networkVaultPath);
@@ -608,9 +877,8 @@ async function setNetworkVaultEnabled(
 
   stopNetworkBackgroundTimers();
   vault.setNetworkRoot('');
-  vaultStatus = buildLocalModeVaultStatus();
+  pushVaultStatus(buildLocalModeVaultStatus());
   viewManager?.setAllSyncState('unconfigured');
-  sendToRenderer('sage:event-vault-status', vaultStatus);
 
   if (!storageSetup.required) {
     await enterOrResumeWorkspace(false);
@@ -638,15 +906,14 @@ async function refreshVaultStatus(refreshDrives = false): Promise<VaultStatusSum
   }
 
   if (!isNetworkVaultActive()) {
-    vaultStatus = buildLocalModeVaultStatus();
-    sendToRenderer('sage:event-vault-status', vaultStatus);
+    pushVaultStatus(buildLocalModeVaultStatus());
     return vaultStatus;
   }
 
   const netPath = vault.getNetworkRoot();
   if (!netPath) {
     const suggested = suggestDefaultVaultPath(cachedDrives);
-    vaultStatus = {
+    pushVaultStatus({
       enabled: true,
       configured: false,
       networkPath: '',
@@ -658,12 +925,11 @@ async function refreshVaultStatus(refreshDrives = false): Promise<VaultStatusSum
       message: suggested
         ? `Phát hiện ổ đĩa mạng (${suggested}) — nhấn để kích hoạt đồng bộ Network Vault`
         : 'Chưa cấu hình đường dẫn ổ đĩa Network'
-    };
-    sendToRenderer('sage:event-vault-status', vaultStatus);
+    });
     return vaultStatus;
   }
 
-  const access = await vault.isReachable(2000);
+  const access = await probeVault({ deep: false, timeoutMs: 6_000 });
   if (access.reachable && access.writable) {
     vaultStatus = {
       enabled: true,
@@ -691,24 +957,31 @@ async function refreshVaultStatus(refreshDrives = false): Promise<VaultStatusSum
         'Ổ đĩa Network tạm ngắt — vui lòng kiểm tra kết nối mạng hoặc chuyển về lưu cục bộ'
     };
     viewManager?.setAllSyncState('offline');
+    networkHealth.reportIoFailure();
   }
 
-  sendToRenderer('sage:event-vault-status', vaultStatus);
+  pushVaultStatus(vaultStatus);
   return vaultStatus;
 }
 
 async function activateSelectedAccount(accountId: string | null): Promise<void> {
-  if (storageSetup.required || (isNetworkVaultActive() && networkGate.mode !== 'connected')) {
+  if (
+    storageSetup.required ||
+    transferActive ||
+    (isNetworkVaultActive() && networkGate.mode !== 'connected')
+  ) {
     return;
   }
   const account = accountId ? store.getAccountById(accountId) || null : null;
-  if (account && nativeZaloManager.isManagedNativeAccount(account)) {
-    await viewManager.activateAccount(null);
-    await nativeZaloManager.activateAccount(account);
-  } else {
-    await nativeZaloManager.activateAccount(null);
-    await viewManager.activateAccount(accountId);
-  }
+  const kind = account ? accountKind(account) : 'web';
+  // Whatever covered the stage goes first, so two accounts never show at once.
+  if (kind !== 'web') await viewManager.activateAccount(null);
+  if (kind !== 'zalo-pc') await nativeZaloManager.activateAccount(null);
+  if (kind !== 'desktop-app') await desktopApps.activateAccount(null);
+
+  if (kind === 'zalo-pc') await nativeZaloManager.activateAccount(account);
+  else if (kind === 'desktop-app') await desktopApps.activateAccount(account);
+  else await viewManager.activateAccount(accountId);
 }
 
 async function syncSingleAccount(
@@ -717,17 +990,24 @@ async function syncSingleAccount(
 ): Promise<{ success: boolean; error?: string }> {
   const account = store.getAccountById(accountId);
   if (!account) return { success: false, error: 'Không tìm thấy tài khoản' };
+  if (!isSyncedAccount(account)) return { success: true };
 
-  if (!isNetworkVaultActive() || networkGate.mode !== 'connected' || !vault.getNetworkRoot()) {
-    viewManager.updateSyncStatus(accountId, {
-      syncState: isNetworkVaultActive() && vault.getNetworkRoot() ? 'offline' : 'unconfigured'
-    });
-    return { success: false, error: 'Ổ đĩa Network chưa được bật hoặc chưa kết nối' };
+  if (!isNetworkUsable()) {
+    const enabled = isNetworkVaultActive() && Boolean(vault.getNetworkRoot());
+    if (enabled) pendingSyncAccounts.add(accountId);
+    viewManager.updateSyncStatus(accountId, { syncState: enabled ? 'offline' : 'unconfigured' });
+    return {
+      success: false,
+      error: enabled
+        ? 'Ổ Network đang mất kết nối. App sẽ tự đồng bộ khi có mạng lại.'
+        : 'Ổ đĩa Network chưa được bật'
+    };
   }
 
-  const access = await vault.isReachable(2500);
+  const access = await vault.isReachable(6_000);
   if (!access.reachable || !access.writable) {
-    enterMidSessionDisconnected(access.error);
+    pendingSyncAccounts.add(accountId);
+    networkHealth.reportIoFailure();
     return { success: false, error: access.error || 'Mất kết nối ổ đĩa Network' };
   }
 
@@ -759,6 +1039,8 @@ async function syncSingleAccount(
       syncState: 'synced',
       lastSyncedAt: result.syncedAt,
       lastSyncError: undefined,
+      hasConflict: false,
+      conflictOwner: undefined,
       chatDbBytes: result.chatDbBytes || metrics.chatDbBytes,
       mediaBytes: metrics.mediaBytes
     });
@@ -766,20 +1048,18 @@ async function syncSingleAccount(
   }
 
   pendingSyncAccounts.add(accountId);
-  const stillUp = await vault.isReachable(1200);
-  if (!stillUp.reachable || !stillUp.writable) {
-    enterMidSessionDisconnected(stillUp.error || result.error);
-  } else {
-    viewManager.updateSyncStatus(accountId, {
-      syncState: 'error',
-      lastSyncError: result.error
-    });
-  }
+  viewManager.updateSyncStatus(accountId, {
+    syncState: result.conflictOwner ? 'conflict' : 'error',
+    hasConflict: Boolean(result.conflictOwner),
+    conflictOwner: result.conflictOwner,
+    lastSyncError: result.error
+  });
+  if (!result.conflictOwner) networkHealth.reportIoFailure();
   return { success: false, error: result.error };
 }
 
 async function syncAllAccounts(forceSnapshot = false): Promise<VaultStatusSummary> {
-  if (!isNetworkVaultActive() || networkGate.mode !== 'connected' || !vault.getNetworkRoot()) {
+  if (!isNetworkUsable() || transferActive) {
     return vaultStatus;
   }
   if (syncAllInFlight) {
@@ -787,21 +1067,20 @@ async function syncAllAccounts(forceSnapshot = false): Promise<VaultStatusSummar
   }
 
   const run = async (): Promise<VaultStatusSummary> => {
-    const access = await vault.isReachable(2500);
+    const access = await vault.isReachable(6_000);
     if (!access.reachable || !access.writable) {
-      enterMidSessionDisconnected(access.error);
+      networkHealth.reportIoFailure();
       return vaultStatus;
     }
 
-    vaultStatus = {
+    pushVaultStatus({
       ...vaultStatus,
       enabled: true,
       state: 'syncing',
       message: 'Đang đồng bộ dữ liệu chat & phiên đăng nhập lên ổ đĩa Network...'
-    };
-    sendToRenderer('sage:event-vault-status', vaultStatus);
+    });
 
-    const accounts = store.getAccounts();
+    const accounts = store.getAccounts().filter(isSyncedAccount);
     const ordered = [...accounts].sort((a, b) => {
       if (a.platform === 'zalo' && b.platform !== 'zalo') return -1;
       if (b.platform === 'zalo' && a.platform !== 'zalo') return 1;
@@ -810,12 +1089,12 @@ async function syncAllAccounts(forceSnapshot = false): Promise<VaultStatusSummar
 
     let anyError = false;
     for (const acc of ordered) {
-      if (!isNetworkVaultActive() || networkGate.mode !== 'connected') break;
+      if (!isNetworkUsable() || transferActive) break;
       const res = await syncSingleAccount(acc.id, forceSnapshot);
       if (!res.success) anyError = true;
     }
 
-    if (!isNetworkVaultActive() || networkGate.mode !== 'connected') {
+    if (!isNetworkUsable()) {
       return vaultStatus;
     }
 
@@ -823,16 +1102,22 @@ async function syncAllAccounts(forceSnapshot = false): Promise<VaultStatusSummar
 
     const nowIso = new Date().toISOString();
     const refreshed = await refreshVaultStatus(false);
+    if (refreshed.reachable && anyError) {
+      pushVaultStatus({
+        ...refreshed,
+        state: 'error',
+        message: 'Có tài khoản chưa đồng bộ được. Mở mục Lưu trữ để xem lý do.'
+      });
+    }
     if (refreshed.reachable && !anyError) {
-      vaultStatus = {
+      pushVaultStatus({
         ...refreshed,
         enabled: true,
         state: 'synced',
         lastGlobalSyncAt: nowIso,
         pendingAccounts: [],
         message: `Đã đồng bộ an toàn ${ordered.length} tài khoản lên ổ đĩa Network`
-      };
-      sendToRenderer('sage:event-vault-status', vaultStatus);
+      });
     }
 
     return vaultStatus;
@@ -869,64 +1154,10 @@ function scheduleBackgroundSync(): void {
   const minutes = Math.max(1, store.getSettings().autoSyncIntervalMinutes || 5);
   autoSyncTimer = setInterval(() => {
     const netRoot = vault.getNetworkRoot();
-    if (
-      !isQuitting &&
-      isNetworkVaultActive() &&
-      networkGate.mode === 'connected' &&
-      netRoot &&
-      !isPathOnLocalSystemDrive(netRoot)
-    ) {
+    if (!isQuitting && isNetworkUsable() && !isPathOnLocalSystemDrive(netRoot)) {
       syncAllAccounts().catch(() => {});
     }
   }, minutes * 60 * 1000);
-}
-
-function startNetworkHealthWatcher(): void {
-  if (healthTimer) clearInterval(healthTimer);
-  if (!isNetworkVaultActive()) {
-    healthTimer = null;
-    return;
-  }
-
-  let heartbeatTick = 0;
-  healthTimer = setInterval(async () => {
-    if (isQuitting || !hasEnteredWorkspace || !isNetworkVaultActive() || healthCheckInFlight) return;
-    if (networkGate.mode !== 'connected') return;
-
-    healthCheckInFlight = true;
-    try {
-      const netPath = vault.getNetworkRoot();
-      if (!netPath) {
-        enterMidSessionDisconnected('Đường dẫn ổ đĩa Network chưa được cấu hình');
-        return;
-      }
-
-      const probeTimeout = syncAllInFlight ? 3000 : 1800;
-      const access = await vault.isReachable(probeTimeout);
-      if (!access.reachable || !access.writable) {
-        consecutiveHealthFailures += 1;
-        if (!syncAllInFlight || consecutiveHealthFailures >= 2) {
-          consecutiveHealthFailures = 0;
-          enterMidSessionDisconnected(access.error);
-        }
-        return;
-      }
-      consecutiveHealthFailures = 0;
-
-      heartbeatTick = (heartbeatTick + 1) % 4;
-      if (heartbeatTick === 0) {
-        const activeIds = new Set([
-          ...viewManager.getMountedAccountIds(),
-          ...nativeZaloManager.getRunningAccountIds()
-        ]);
-        for (const id of activeIds) {
-          await vault.acquireProfileLock(id).catch(() => {});
-        }
-      }
-    } finally {
-      healthCheckInFlight = false;
-    }
-  }, 5000);
 }
 
 function loadAppIconImage(): Electron.NativeImage {
@@ -1013,14 +1244,23 @@ async function createMainWindow(): Promise<void> {
     }
   }
 
+  const movedToApp = await store.moveWhatsAppToApp((await detectDesktopApps())['wa-app']);
+
   const settings = store.getSettings();
-  nativeTheme.themeSource = settings.theme === 'light' ? 'light' : 'dark';
+  nativeTheme.themeSource = settings.theme;
+  nativeTheme.on('updated', () => {
+    viewManager?.applyTheme();
+    sendToRenderer('sage:event-system-theme', nativeTheme.shouldUseDarkColors ? 'dark' : 'light');
+  });
+  powerMonitor.on('suspend', () => networkHealth.suspend());
+  powerMonitor.on('resume', () => networkHealth.resume());
   vault = new NetworkVaultService({
     localRuntimeRoot: path.join(activeDataRoot, 'profiles-runtime'),
     localDownloadFallbackRoot: path.join(activeDataRoot, 'downloads'),
     networkRoot: settings.networkVaultEnabled ? settings.networkVaultPath : '',
     maxSnapshots: settings.maxSnapshotsPerAccount
   });
+  await completeLocalMove();
 
   vaultStatus = settings.networkVaultEnabled
     ? {
@@ -1056,7 +1296,9 @@ async function createMainWindow(): Promise<void> {
   sessionManager.setDownloadSavedListener((info) => {
     sendToRenderer('sage:event-toast', {
       kind: 'success',
-      text: `Đã lưu "${info.fileName}" vào ổ đĩa Network`
+      text: info.isNetwork
+        ? `Đã lưu "${info.fileName}" vào ổ Network`
+        : `Đã tải "${info.fileName}", sẽ tự chuyển lên ổ Network khi có kết nối`
     });
   });
   sessionManager.setDownloadFailedListener((info) => {
@@ -1065,9 +1307,8 @@ async function createMainWindow(): Promise<void> {
       text: info.reason
     });
   });
-  sessionManager.setNetworkErrorListener((reason) => {
-    enterMidSessionDisconnected(reason);
-  });
+  sessionManager.setNetworkErrorListener(() => networkHealth.reportIoFailure());
+  sessionManager.setNetworkUpCheck(isNetworkUsable);
 
   sessionManager.setScreenPickerHandler(async (req: ScreenPickerRequest) => {
     if (
@@ -1128,12 +1369,14 @@ async function createMainWindow(): Promise<void> {
     accountPreloadPath: resolveAccountPreloadPath(path.join(__dirname, '../preload')),
     onStatusChanged: (status) => sendToRenderer('sage:event-account-status', status),
     onFindResult: (result) => sendToRenderer('sage:event-find-result', result),
+    onPageLoaded: (accountId) => avatarService.pageLoaded(accountId),
     onShortcut: (action) => {
       if (action.type === 'toggle-find' && mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.focus();
       }
       sendToRenderer('sage:event-shortcut', action);
-    }
+    },
+    onGoogleSignIn: (accountId) => void browserSignIn.start(accountId, true)
   });
 
   nativeZaloManager = new NativeZaloManager({
@@ -1145,6 +1388,84 @@ async function createMainWindow(): Promise<void> {
     }
   });
 
+  desktopApps = new DesktopAppManager({
+    mainWindow,
+    store,
+    getHome: (accountId) => vault.getLocalAppHome(accountId),
+    onStatusPatch: (accountId, patch) => viewManager.updateSyncStatus(accountId, patch),
+    onWantsAttention: (accountId) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      sendToRenderer('sage:event-select-account', accountId);
+    }
+  });
+
+  browserSignIn = new BrowserSignIn({
+    tempDir: app.getPath('temp'),
+    getAccount: (accountId) => store.getAccountById(accountId),
+    getSession: async (account) => (await sessionManager.ensureSession(account)).session,
+    reopen: (account, localStorage) => viewManager.reopenSignedIn(account, localStorage),
+    onState: (state) => {
+      sendToRenderer('sage:event-browser-sign-in', state);
+      if (!state && !isQuitting && mainWindow && !mainWindow.isDestroyed()) mainWindow.focus();
+    },
+    onToast: (kind, text) => sendToRenderer('sage:event-toast', { kind, text })
+  });
+
+  avatarService = new AvatarService({
+    store,
+    getWebContents: (accountId) => viewManager.getWebContents(accountId),
+    getZaloProfileHome: (accountId) => nativeZaloManager.getProfileHome(accountId),
+    getFormerWebSession: async (account) => {
+      const profile = path.join(vault.getLocalProfileDir(account.id), 'IndexedDB');
+      if (!hasEnteredWorkspace || transferActive || !fs.existsSync(profile)) return null;
+      return (await sessionManager.ensureSession(account)).session;
+    },
+    onChanged: () => {
+      sendToRenderer('sage:event-accounts', store.getAccounts());
+      // Other PCs read the account list, pictures included, from the Network Drive.
+      if (isNetworkUsable() && !transferActive) {
+        void vault.writeVaultManifest(store.getAccounts()).catch(() => {});
+      }
+    }
+  });
+  avatarService.start();
+
+  storageMode = new StorageModeSwitcher({
+    store,
+    vault,
+    sessionManager,
+    viewManager,
+    nativeZaloManager,
+    desktopApps,
+    getDataDir: () => store.getSettings().dataStoragePath || activeDataRoot,
+    pauseSync: async () => {
+      await browserSignIn.cancel();
+      transferActive = true;
+      syncBlockedState();
+      stopNetworkBackgroundTimers();
+      await syncAllInFlight?.catch(() => {});
+    },
+    applyMode: async (useNetwork, networkPath) => {
+      transferActive = false;
+      syncBlockedState();
+      await setNetworkVaultEnabled(useNetwork, networkPath);
+      viewManager.warmKeepAliveAccounts().catch(() => {});
+    },
+    resumePreviousMode: async () => {
+      transferActive = false;
+      if (isQuitting) return;
+      syncBlockedState();
+      const access = isNetworkVaultActive()
+        ? await probeVault({ deep: false, timeoutMs: 6_000 })
+        : null;
+      await enterOrResumeWorkspace(false, { networkDown: access?.reachable === false });
+      viewManager.warmKeepAliveAccounts().catch(() => {});
+    },
+    onProgress: (progress) => sendToRenderer('sage:event-transfer', progress)
+  });
+
   syncBlockedState();
 
   registerIpcHandlers({
@@ -1154,6 +1475,9 @@ async function createMainWindow(): Promise<void> {
     sessionManager,
     viewManager,
     nativeZaloManager,
+    desktopApps,
+    avatarService,
+    browserSignIn,
     activateSelectedAccount,
     getVaultStatus: () => vaultStatus,
     getNetworkGate: () => networkGate,
@@ -1161,6 +1485,8 @@ async function createMainWindow(): Promise<void> {
     configureStorage,
     setNetworkVaultEnabled,
     reconnectNetwork: () => verifyOrReconnectNetwork(true),
+    workWithoutNetwork,
+    storageMode,
     quitApplication: () => {
       isQuitting = true;
       app.quit();
@@ -1220,30 +1546,30 @@ async function createMainWindow(): Promise<void> {
     });
 
     // Detect mapped Network Drives asynchronously in background (never blocks startup)
-    void detectWindowsNetworkDrives()
-      .then((drives) => {
-        cachedDrives = drives;
-        storageSetup = { ...storageSetup, networkDrives: drives };
-        sendToRenderer('sage:event-storage-setup', storageSetup);
-        vaultStatus = { ...vaultStatus, detectedDrives: drives };
-        sendToRenderer('sage:event-vault-status', vaultStatus);
-        if (networkGate.mode !== 'connected') {
-          networkGate = { ...networkGate, detectedDrives: drives };
-          sendToRenderer('sage:event-network-gate', networkGate);
-        }
-      })
-      .catch(() => {});
+    void refreshNetworkDrives();
+
+    if (movedToApp) {
+      sendToRenderer('sage:event-toast', {
+        kind: 'info',
+        text: `${movedToApp.name} giờ mở bằng ứng dụng WhatsApp. Muốn dùng lại bản web, đổi Kiểu mở trong cấu hình tài khoản.`
+      });
+    }
+    if (startupWarning) {
+      sendToRenderer('sage:event-toast', { kind: 'warning', text: startupWarning });
+      startupWarning = '';
+    }
 
     if (storageSetup.required) {
       // Wait for user to choose Drive C: or D: (and optional Network Vault) on first launch
+      const legacyData = await findLegacyPrismData(app.getPath('exe'));
+      if (legacyData) pushStorageSetup({ ...storageSetup, legacyData });
       return;
     }
 
     if (isNetworkVaultActive()) {
       await verifyOrReconnectNetwork(false);
     } else {
-      vaultStatus = buildLocalModeVaultStatus();
-      sendToRenderer('sage:event-vault-status', vaultStatus);
+      pushVaultStatus(buildLocalModeVaultStatus());
       await enterOrResumeWorkspace(false);
     }
   });
@@ -1264,6 +1590,19 @@ app.on('second-instance', () => {
   }
 });
 
+/**
+ * Ends the final sync when the share stops answering for good, so closing the app never hangs.
+ * What is missing stays in the local copies and is uploaded at the next start.
+ */
+async function waitForShareLoss(finished: () => boolean): Promise<void> {
+  let failures = 0;
+  while (!finished() && failures < 3) {
+    await new Promise((resolve) => setTimeout(resolve, 5_000));
+    const access = await vault.isReachable(9_000, { deep: false });
+    failures = access.reachable ? 0 : failures + 1;
+  }
+}
+
 let shutdownInProgress = false;
 app.on('before-quit', (event) => {
   isQuitting = true;
@@ -1273,6 +1612,9 @@ app.on('before-quit', (event) => {
 
   (async () => {
     try {
+      const knownOffline = networkHealth.isRunning() && networkHealth.getState() === 'offline';
+      storageMode?.cancel();
+      void browserSignIn?.cancel();
       stopNetworkBackgroundTimers();
       clearAllPendingScreenPickers();
 
@@ -1285,11 +1627,13 @@ app.on('before-quit', (event) => {
 
       const netEnabled = isNetworkVaultActive();
       const netRoot = netEnabled ? vault?.getNetworkRoot() || '' : '';
-      const access = netRoot
-        ? await vault.isReachable(1500)
+      let access = netRoot
+        ? await vault.isReachable(knownOffline ? 3_000 : 6_000)
         : { reachable: false, writable: false };
+      if (netRoot && !knownOffline && !access.reachable) access = await vault.isReachable(6_000);
       const canSyncToNetwork =
         netEnabled &&
+        !transferActive &&
         networkGate.mode === 'connected' &&
         Boolean(netRoot) &&
         access.reachable &&
@@ -1303,6 +1647,8 @@ app.on('before-quit', (event) => {
         );
       }
 
+      avatarService?.stop();
+
       // 1. Export portable cookies while Chromium sessions are still active (only if Network Vault is enabled & online)
       const accounts = store?.getAccounts() || [];
       const preferDirectNetwork =
@@ -1313,13 +1659,15 @@ app.on('before-quit', (event) => {
       >();
       if (canSyncToNetwork) {
         for (const acc of accounts) {
-          if (acc.platform === 'zalo' && acc.variantId === 'zalo-native') continue;
+          if (accountKind(acc) !== 'web') continue;
           const cookies = await sessionManager.exportPortableCookies(acc.id);
           cookieSnapshots.set(acc.id, cookies);
         }
       }
 
-      // 2. Gracefully close every real Zalo.exe (WM_CLOSE -> SQLite flush) and destroy WebContentsViews
+      // 2. Gracefully close every real Zalo.exe (WM_CLOSE -> SQLite flush) and destroy WebContentsViews.
+      //    The other apps get their windows back first: Windows would destroy them with ours.
+      await desktopApps?.closeAllForShutdown();
       if (nativeZaloManager) {
         await nativeZaloManager.closeAllForShutdown();
       }
@@ -1329,17 +1677,26 @@ app.on('before-quit', (event) => {
 
       // 3. Final atomic sync strictly to Network Vault when enabled & online
       if (canSyncToNetwork) {
-        for (const acc of accounts) {
-          const isNative = acc.platform === 'zalo' && acc.variantId === 'zalo-native';
-          const res = isNative
-            ? await vault.syncNativeZaloToNetwork(acc, undefined, true, preferDirectNetwork)
-            : await vault.syncProfileToNetwork(acc, cookieSnapshots.get(acc.id));
-          if (res.success) {
-            await store.updateAccountSyncMeta(acc.id, res.revision, res.syncedAt);
+        const finalSync = async (): Promise<void> => {
+          for (const acc of accounts.filter(isSyncedAccount)) {
+            const isNative = accountKind(acc) === 'zalo-pc';
+            const res = isNative
+              ? await vault.syncNativeZaloToNetwork(acc, undefined, true, preferDirectNetwork)
+              : await vault.syncProfileToNetwork(acc, cookieSnapshots.get(acc.id));
+            if (res.success) {
+              await store.updateAccountSyncMeta(acc.id, res.revision, res.syncedAt);
+            }
+            await vault.releaseProfileLock(acc.id);
           }
-          await vault.releaseProfileLock(acc.id);
-        }
-        await vault.writeVaultManifest(store.getAccounts()).catch(() => {});
+          await vault.writeVaultManifest(store.getAccounts()).catch(() => {});
+        };
+        let finished = false;
+        await Promise.race([
+          finalSync().finally(() => {
+            finished = true;
+          }),
+          waitForShareLoss(() => finished)
+        ]);
       }
     } catch {
       // Ensure app always exits cleanly

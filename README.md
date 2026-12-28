@@ -1,6 +1,6 @@
 # Sage Social
 
-Ứng dụng desktop đa tài khoản mạng xã hội giao diện **Liquid Glass** dành cho Windows — quản lý đồng thời nhiều tài khoản **Zalo (Zalo PC App chính chủ `Zalo.exe`), Facebook, Instagram, LinkedIn và Telegram** trong một cửa sổ duy nhất mà **không cần Sandboxie**.
+Ứng dụng desktop đa tài khoản mạng xã hội giao diện **Liquid Glass** dành cho Windows — quản lý đồng thời nhiều tài khoản **Zalo (Zalo PC App chính chủ `Zalo.exe`), Facebook, Instagram, LinkedIn, Telegram, WhatsApp, LINE Official Account, X, TikTok, Threads, Discord** và bất kỳ trang web nào khác trong một cửa sổ duy nhất mà **không cần Sandboxie**.
 
 ---
 
@@ -8,7 +8,9 @@
 
 ### 1. Đa tài khoản cách ly 100% — không cần Sandboxie
 - **Zalo PC chính chủ (`Zalo.exe`)**: Khởi chạy từng phiên bản Zalo PC độc lập với thư mục dữ liệu cô lập hoàn toàn, nhúng trực tiếp vào giao diện **Sage Social** bằng lõi **Rust N-API + Win32** (`sage-native`), không xung đột với Zalo cá nhân trên máy và hỗ trợ dự phòng Zalo Web / Zalo OA.
-- **Facebook, Instagram, LinkedIn, Telegram**: Mỗi tài khoản chạy trên phân vùng Chromium độc lập (`session.fromPath`) kèm `WebContentsView` riêng biệt — tách biệt hoàn toàn Cookies, LocalStorage, IndexedDB, Service Worker và Cache.
+- **WhatsApp, Telegram và LINE cũng là ứng dụng thật**: Sage mở đúng app đã cài trên máy và đặt cửa sổ của nó vào khung (`desktopAppManager.ts`). Telegram mở được nhiều tài khoản, mỗi tài khoản một thư mục riêng. WhatsApp và LINE mỗi máy chỉ đăng nhập được một tài khoản, số thứ hai dùng bản web. Dữ liệu do chính app giữ trên máy này, không đồng bộ lên ổ Network.
+- **Các nền tảng dạng web** (Facebook, Instagram, TikTok, X, Threads, LinkedIn, Discord, trang tự thêm): Mỗi tài khoản chạy trên phân vùng Chromium độc lập (`session.fromPath`) kèm `WebContentsView` riêng biệt — tách biệt hoàn toàn Cookies, LocalStorage, IndexedDB, Service Worker và Cache.
+- **Ảnh đại diện tự động**: thanh bên dùng đúng ảnh của người đang đăng nhập, lấy từ trang đã mở hoặc từ dữ liệu Zalo PC trên máy (`avatarService.ts`). Không chắc là ảnh của chính tài khoản thì giữ chữ cái đầu tên. Ứng dụng WhatsApp, Telegram và LINE không cho đọc ảnh, nên có nút chọn ảnh trong cấu hình tài khoản; WhatsApp từng đăng nhập bản web trong Sage thì dùng lại ảnh của phiên đó.
 - Tùy chọn **Proxy riêng cho từng tài khoản** (`HTTP` / `SOCKS5`) giúp tách IP linh hoạt.
 
 ### 2. Chọn ổ đĩa lưu dữ liệu linh hoạt (Ổ C / Ổ D / Tùy chỉnh) & Tùy chọn Ổ đĩa Network
@@ -19,6 +21,7 @@
 ### 3. Đầy đủ chức năng gốc của các nền tảng
 - Chống đăng xuất Zalo (khóa vân tay Chrome chuẩn, cấp quyền `persistent-storage`, chạy nền không ngủ đông & thu nhỏ xuống System Tray).
 - Đầy đủ gọi thoại/video WebRTC, chia sẻ màn hình có bộ chọn cửa sổ/màn hình kèm âm thanh hệ thống, xem video/Stories/Reels mượt mà, tải lên/tải xuống tệp, thông báo badge chưa đọc theo thời gian thực, tìm kiếm trong trang (`Ctrl+F`), zoom (`Ctrl +/-/0`), menu chuột phải tiếng Việt.
+- **Đăng nhập bằng Google**: Google không cho đăng nhập trong app nhúng trình duyệt, nên Sage mở một cửa sổ Chrome hoặc Edge riêng để bạn đăng nhập, rồi chỉ lấy phiên của trang đó về tài khoản và xóa cửa sổ tạm (`browserSignIn.ts`). Có thể mở tay trong cấu hình tài khoản khi trang báo lỗi đăng nhập kiểu khác.
 - Bộ định tuyến Popup thông minh: OAuth, 2FA và cuộc gọi Messenger/Zalo mở trong cửa sổ con dùng chung phiên tài khoản; liên kết ngoài mở bằng trình duyệt mặc định.
 
 ### 4. Giao diện Liquid Glass (Tối & Sáng) + Lõi Hybrid Rust N-API
@@ -33,6 +36,8 @@
 - **Hệ điều hành**: Windows 10 / Windows 11 (x64)
 - **Node.js**: v20 trở lên (khi chạy từ mã nguồn)
 - **Zalo PC** *(tùy chọn)*: Cài sẵn Zalo PC nếu muốn dùng chế độ **Zalo PC App (Chính chủ)**; nếu chưa cài vẫn dùng được **Zalo Web** ngay lập tức.
+- **WhatsApp, Telegram Desktop, LINE** *(tùy chọn)*: Cài app nào thì dùng được dạng ứng dụng của app đó; chưa cài thì Sage đưa sẵn liên kết tới trang tải chính thức.
+- **Visual Studio Build Tools** *(tùy chọn)*: Chỉ cần khi sửa `native/app-host`, biên dịch lại bằng `npm run build:app-host`.
 - **Rust toolchain** *(tùy chọn)*: Bản dựng sẵn `native/bin/sage_native.win32-x64-msvc.node` đã đi kèm trong repo. Chỉ cần cài Rust nếu bạn muốn chỉnh sửa và biên dịch lại mã nguồn Rust trong `native/sage-native`.
 
 ---
@@ -75,7 +80,7 @@ Bộ cài sau khi đóng gói sẽ nằm trong thư mục `dist/`:
 
 | Phím tắt | Chức năng |
 | --- | --- |
-| `Ctrl + 1..5` | Chuyển nhanh giữa Zalo, Facebook, Instagram, LinkedIn, Telegram |
+| `Ctrl + 1..9` | Chuyển nhanh giữa các nền tảng đang có tài khoản, theo thứ tự trên thanh bên |
 | `Ctrl + Tab` | Chuyển qua lại các tài khoản trong nền tảng hiện tại |
 | `Ctrl + N` | Thêm tài khoản mới |
 | `Ctrl + F` | Tìm kiếm trong trang hiện tại |

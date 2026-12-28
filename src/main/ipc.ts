@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { app, BrowserWindow, dialog, ipcMain, nativeTheme, shell } from 'electron';
+import { accountKind, DESKTOP_APPS, isSyncedAccount } from '@shared/platforms';
 import type {
   AppBootstrapState,
   AppSettings,
@@ -12,11 +13,18 @@ import type {
   PlatformId,
   SocialAccount,
   StorageSetupState,
+  TransferDirection,
+  TransferPlan,
+  TransferResult,
   UpdateAccountInput,
   VaultStatusSummary,
   ViewportBounds
 } from '@shared/types';
 import { AppStore } from './services/appStore';
+import type { AvatarService } from './services/avatarService';
+import type { BrowserSignIn } from './services/browserSignIn';
+import type { DesktopAppManager } from './services/desktopAppManager';
+import { detectDesktopApps } from './services/desktopApps';
 import { NativeZaloManager } from './services/nativeZaloManager';
 import {
   detectLocalStorageDrives,
@@ -24,6 +32,7 @@ import {
 } from './services/networkDrive';
 import { NetworkVaultService } from './services/networkVault';
 import { SessionManager } from './services/sessionManager';
+import type { StorageModeSwitcher } from './services/storageMode';
 import { ViewManager } from './services/viewManager';
 
 export interface IpcContext {
@@ -33,6 +42,9 @@ export interface IpcContext {
   sessionManager: SessionManager;
   viewManager: ViewManager;
   nativeZaloManager: NativeZaloManager;
+  desktopApps: DesktopAppManager;
+  avatarService: AvatarService;
+  browserSignIn: BrowserSignIn;
   activateSelectedAccount: (accountId: string | null) => Promise<void>;
   getVaultStatus: () => VaultStatusSummary;
   getNetworkGate: () => NetworkGateState;
@@ -40,6 +52,8 @@ export interface IpcContext {
   configureStorage: (input: ConfigureStorageInput) => Promise<ConfigureStorageResult>;
   setNetworkVaultEnabled: (enabled: boolean, vaultPath?: string) => Promise<VaultStatusSummary>;
   reconnectNetwork: () => Promise<NetworkGateState>;
+  workWithoutNetwork: () => Promise<NetworkGateState>;
+  storageMode: StorageModeSwitcher;
   quitApplication: () => void;
   refreshVaultStatus: (refreshDrives?: boolean) => Promise<VaultStatusSummary>;
   syncAccount: (accountId: string) => Promise<{ success: boolean; error?: string }>;
@@ -52,7 +66,8 @@ export interface IpcContext {
 }
 
 export function registerIpcHandlers(ctx: IpcContext): void {
-  const { mainWindow, store, vault, sessionManager, viewManager, nativeZaloManager } = ctx;
+  const { mainWindow, store, vault, sessionManager, viewManager, nativeZaloManager, desktopApps } =
+    ctx;
 
   ipcMain.handle('sage:bootstrap', async (): Promise<AppBootstrapState> => {
     const currentVaultStatus = ctx.getVaultStatus();
@@ -68,6 +83,8 @@ export function registerIpcHandlers(ctx: IpcContext): void {
       vaultStatus: currentVaultStatus,
       networkGate: ctx.getNetworkGate(),
       storageSetup: ctx.getStorageSetup(),
+      transfer: ctx.storageMode.getProgress(),
+      systemTheme: nativeTheme.shouldUseDarkColors ? 'dark' : 'light',
       zaloInstall,
       appVersion: app.getVersion(),
       chromiumVersion: process.versions.chrome || '134.0.0.0'
@@ -105,6 +122,23 @@ export function registerIpcHandlers(ctx: IpcContext): void {
     return ctx.reconnectNetwork();
   });
 
+  ipcMain.handle('sage:work-without-network', () => ctx.workWithoutNetwork());
+
+  // Moving all data between the Network Drive and this PC
+  ipcMain.handle(
+    'sage:transfer-plan',
+    (_e, direction: TransferDirection, networkPath?: string): Promise<TransferPlan> =>
+      ctx.storageMode.plan(direction, networkPath)
+  );
+
+  ipcMain.handle(
+    'sage:transfer-start',
+    (_e, direction: TransferDirection, networkPath?: string): Promise<TransferResult> =>
+      ctx.storageMode.run(direction, networkPath)
+  );
+
+  ipcMain.handle('sage:transfer-cancel', () => ctx.storageMode.cancel());
+
   // Local Storage Setup & Relocation (Drive C:, Drive D:, or custom folder)
   ipcMain.handle('sage:detect-local-drives', async (): Promise<LocalDriveOption[]> => {
     return detectLocalStorageDrives();
@@ -138,10 +172,12 @@ export function registerIpcHandlers(ctx: IpcContext): void {
   ipcMain.handle('sage:viewport-bounds', (_e, bounds: ViewportBounds) => {
     viewManager.setViewportBounds(bounds);
     nativeZaloManager.setStageBounds(bounds);
+    desktopApps.setStageBounds(bounds);
   });
 
   ipcMain.handle('sage:overlay-visible', async (_e, visible: boolean) => {
     nativeZaloManager.setOverlayVisible(visible);
+    desktopApps.setOverlayVisible(visible);
     return viewManager.setOverlayVisible(visible);
   });
 
@@ -171,6 +207,8 @@ export function registerIpcHandlers(ctx: IpcContext): void {
     async (_e, input: UpdateAccountInput): Promise<SocialAccount | null> => {
       const prev = store.getAccountById(input.id);
       const prevVariant = prev?.variantId;
+      const prevKind = prev && accountKind(prev);
+      const prevUrl = prev?.customUrl;
       const updated = await store.updateAccount(input);
       if (!updated) return null;
 
@@ -179,30 +217,33 @@ export function registerIpcHandlers(ctx: IpcContext): void {
       viewManager.setAccountKeepAlive(updated.id, updated.keepAlive);
 
       if (prevVariant && prevVariant !== updated.variantId) {
-        const wasNative = updated.platform === 'zalo' && prevVariant === 'zalo-native';
-        const isNowNative = updated.platform === 'zalo' && updated.variantId === 'zalo-native';
-        if (wasNative && !isNowNative) {
-          await nativeZaloManager.closeAccountInstance(updated.id);
+        const kind = accountKind(updated);
+        if (kind === 'web' && prevKind === 'web') {
+          await viewManager.navigateAccountToVariant(updated);
+        } else {
+          if (prevKind === 'zalo-pc') await nativeZaloManager.closeAccountInstance(updated.id);
+          else if (prevKind === 'desktop-app') await desktopApps.closeAccount(updated.id);
+          else await viewManager.destroyAccountView(updated.id);
           viewManager.updateSyncStatus(updated.id, {
-            isNativeApp: false,
+            isNativeApp: kind !== 'web',
+            mounted: false,
+            loading: false,
+            unreadCount: 0,
+            surfaceColor: undefined,
+            surfaceTheme: undefined,
             nativePid: undefined,
             nativeDetached: false,
             nativeError: undefined,
+            nativeMissing: false,
             externalDuplicateZalo: false,
             zaloSyncConfirmStalled: false
           });
           if (store.getActiveAccountId() === updated.id) {
             await ctx.activateSelectedAccount(updated.id);
           }
-        } else if (!wasNative && isNowNative) {
-          await viewManager.destroyAccountView(updated.id);
-          viewManager.updateSyncStatus(updated.id, { isNativeApp: true });
-          if (store.getActiveAccountId() === updated.id) {
-            await ctx.activateSelectedAccount(updated.id);
-          }
-        } else {
-          await viewManager.navigateAccountToVariant(updated);
         }
+      } else if (prevUrl !== updated.customUrl) {
+        await viewManager.navigateAccountToVariant(updated);
       }
 
       if (store.getSettings().networkVaultEnabled) {
@@ -216,6 +257,7 @@ export function registerIpcHandlers(ctx: IpcContext): void {
     'sage:delete-account',
     async (_e, accountId: string, deleteNetworkData: boolean): Promise<boolean> => {
       await nativeZaloManager.closeAccountInstance(accountId);
+      await desktopApps.closeAccount(accountId);
       await viewManager.destroyAccountView(accountId);
       sessionManager.releaseSessionReference(accountId);
       if (store.getSettings().networkVaultEnabled) {
@@ -271,7 +313,7 @@ export function registerIpcHandlers(ctx: IpcContext): void {
   // Settings
   ipcMain.handle('sage:update-settings', async (_e, patch: Partial<AppSettings>) => {
     const updated = await store.updateSettings(patch);
-    if (patch.theme === 'dark' || patch.theme === 'light') {
+    if (patch.theme) {
       nativeTheme.themeSource = updated.theme;
     }
     if (typeof patch.maxSnapshotsPerAccount === 'number') {
@@ -334,8 +376,8 @@ export function registerIpcHandlers(ctx: IpcContext): void {
   ipcMain.handle('sage:list-snapshots', async (_e, accountId: string) => {
     if (!store.getSettings().networkVaultEnabled) return [];
     const account = store.getAccountById(accountId);
-    const isNative = Boolean(account && account.platform === 'zalo' && account.variantId === 'zalo-native');
-    return vault.listSnapshots(accountId, isNative);
+    if (!account || !isSyncedAccount(account)) return [];
+    return vault.listSnapshots(accountId, accountKind(account) === 'zalo-pc');
   });
 
   ipcMain.handle(
@@ -343,9 +385,9 @@ export function registerIpcHandlers(ctx: IpcContext): void {
     async (_e, accountId: string, snapshotId: string): Promise<boolean> => {
       if (!store.getSettings().networkVaultEnabled) return false;
       const account = store.getAccountById(accountId);
-      if (!account) return false;
+      if (!account || !isSyncedAccount(account)) return false;
 
-      const isNative = account.platform === 'zalo' && account.variantId === 'zalo-native';
+      const isNative = accountKind(account) === 'zalo-pc';
       const wasActive = store.getActiveAccountId() === accountId;
 
       if (isNative) {
@@ -389,7 +431,7 @@ export function registerIpcHandlers(ctx: IpcContext): void {
       if (acc.keepAlive) {
         if (nativeZaloManager.isManagedNativeAccount(acc)) {
           await nativeZaloManager.ensureLaunched(acc).catch(() => {});
-        } else {
+        } else if (accountKind(acc) === 'web') {
           await viewManager.ensureViewMounted(acc).catch(() => {});
         }
       }
@@ -411,16 +453,49 @@ export function registerIpcHandlers(ctx: IpcContext): void {
     }
   );
 
-  // Native Zalo PC App Controls
-  ipcMain.handle('sage:native-zalo-toggle-detach', async (_e, accountId: string) => {
-    return nativeZaloManager.toggleDetached(accountId);
+  // Windows apps inside the window: Zalo PC, WhatsApp, Telegram and LINE
+  ipcMain.handle('sage:app-toggle-detach', async (_e, accountId: string) => {
+    const account = store.getAccountById(accountId);
+    if (!account) return false;
+    return accountKind(account) === 'desktop-app'
+      ? desktopApps.toggleDetached(accountId)
+      : nativeZaloManager.toggleDetached(accountId);
   });
 
-  ipcMain.handle('sage:native-zalo-restart', async (_e, accountId: string) => {
+  ipcMain.handle('sage:app-restart', async (_e, accountId: string) => {
     const account = store.getAccountById(accountId);
     if (!account) return;
-    await nativeZaloManager.restartAccount(account);
+    if (accountKind(account) === 'desktop-app') await desktopApps.restartAccount(account);
+    else await nativeZaloManager.restartAccount(account);
   });
+
+  ipcMain.handle('sage:detect-desktop-apps', () => detectDesktopApps());
+
+  ipcMain.handle('sage:open-app-download', async (_e, variantId: string) => {
+    const app = DESKTOP_APPS[variantId];
+    if (app) await shell.openExternal(app.downloadUrl);
+  });
+
+  ipcMain.handle('sage:choose-avatar', async (_e, accountId: string): Promise<boolean> => {
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Chọn ảnh đại diện',
+      filters: [{ name: 'Ảnh', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif'] }],
+      properties: ['openFile']
+    });
+    if (result.canceled || result.filePaths.length === 0) return false;
+    if (!(await ctx.avatarService.choose(accountId, result.filePaths[0]))) {
+      throw new Error('Tệp này không phải ảnh dùng được. Hãy chọn ảnh JPG hoặc PNG.');
+    }
+    return true;
+  });
+
+  ipcMain.handle('sage:browser-sign-in', (_e, accountId: string) =>
+    ctx.browserSignIn.start(accountId, false)
+  );
+  ipcMain.handle('sage:browser-sign-in-finish', () => ctx.browserSignIn.finish());
+  ipcMain.handle('sage:browser-sign-in-cancel', () => ctx.browserSignIn.cancel());
+
+  ipcMain.handle('sage:clear-avatar', (_e, accountId: string) => ctx.avatarService.clear(accountId));
 
   ipcMain.handle('sage:native-zalo-close-external', async () => {
     return nativeZaloManager.closeExternalStandaloneZalo();

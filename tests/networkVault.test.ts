@@ -558,4 +558,70 @@ describe('NetworkVaultService', () => {
     const snaps = await vault.listNativeZaloSnapshots(acc.id);
     expect(snaps.some((s) => s.id.includes('pre-reset'))).toBe(true);
   });
+
+  it('never uploads over an account that another PC has open', async () => {
+    const pc = (machineName: string): NetworkVaultService =>
+      new NetworkVaultService({
+        localRuntimeRoot: path.join(tmpRoot, machineName),
+        localDownloadFallbackRoot: localDownloadRoot,
+        networkRoot: networkShareRoot,
+        machineName
+      });
+    const account = makeZaloAccount('zalo_shared');
+    const [a, b] = [pc('PC-A'), pc('PC-B')];
+    for (const [vault, text] of [[a, 'from A'], [b, 'from B']] as const) {
+      const dir = path.join(vault.getLocalProfileDir(account.id), 'IndexedDB');
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(path.join(dir, 'chat.db'), text, 'utf8');
+    }
+    expect((await a.syncProfileToNetwork(account, [])).success).toBe(true);
+
+    const refused = await b.syncProfileToNetwork(account, []);
+    expect(refused).toMatchObject({ success: false, conflictOwner: 'PC-A' });
+    const saved = path.join(a.getVaultCurrentDir(account.id), 'IndexedDB', 'chat.db');
+    expect(await fs.readFile(saved, 'utf8')).toBe('from A');
+
+    await a.releaseProfileLock(account.id);
+    expect((await b.syncProfileToNetwork(account, [])).success).toBe(true);
+  });
+
+  it('keeps the vault key when it cannot be read, so saved logins stay readable', async () => {
+    const vault = new NetworkVaultService({
+      localRuntimeRoot,
+      localDownloadFallbackRoot: localDownloadRoot,
+      networkRoot: networkShareRoot,
+      machineName: 'PC-A'
+    });
+    await vault.ensureVaultInitialized();
+    const keyPath = path.join(networkShareRoot, '.vault-key');
+    const key = await fs.readFile(keyPath, 'utf8');
+    await vault.ensureVaultInitialized();
+    expect(await fs.readFile(keyPath, 'utf8')).toBe(key);
+
+    // A path that exists but fails to read stands in for a share dropping at that moment.
+    await fs.rm(keyPath);
+    await fs.mkdir(keyPath);
+    await vault.ensureVaultInitialized().catch(() => false);
+    expect((await fs.stat(keyPath)).isDirectory()).toBe(true);
+  });
+
+  it('moves a finished download to the Network Drive without overwriting a file of the same name', async () => {
+    const vault = new NetworkVaultService({
+      localRuntimeRoot,
+      localDownloadFallbackRoot: localDownloadRoot,
+      networkRoot: networkShareRoot,
+      machineName: 'PC-A'
+    });
+    const queue = vault.getDownloadQueueDir(makeZaloAccount());
+    const moved: string[] = [];
+    for (const text of ['first', 'second']) {
+      await fs.mkdir(queue, { recursive: true });
+      await fs.writeFile(path.join(queue, 'báo giá.pdf'), text, 'utf8');
+      moved.push(await vault.moveQueuedDownloadToNetwork(path.join(queue, 'báo giá.pdf')));
+    }
+    expect(moved.map((p) => path.basename(p))).toEqual(['báo giá.pdf', 'báo giá (2).pdf']);
+    expect(await Promise.all(moved.map((p) => fs.readFile(p, 'utf8')))).toEqual(['first', 'second']);
+    expect(await fs.readdir(queue)).toEqual([]);
+    await expect(vault.moveQueuedDownloadToNetwork(path.join(tmpRoot, 'x.pdf'))).rejects.toThrow();
+  });
 });

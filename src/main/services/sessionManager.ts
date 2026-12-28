@@ -51,7 +51,8 @@ export class SessionManager {
     fileName: string;
     reason: string;
   }) => void;
-  private onNetworkError?: (reason: string) => void;
+  private onNetworkError?: () => void;
+  private isNetworkUp: () => boolean = () => true;
 
   constructor(store: AppStore, vault: NetworkVaultService) {
     this.store = store;
@@ -62,8 +63,13 @@ export class SessionManager {
     this.screenPickerHandler = handler;
   }
 
-  setNetworkErrorListener(listener: (reason: string) => void): void {
+  /** Called when a finished download could not reach the Network Drive yet. */
+  setNetworkErrorListener(listener: () => void): void {
     this.onNetworkError = listener;
+  }
+
+  setNetworkUpCheck(check: () => boolean): void {
+    this.isNetworkUp = check;
   }
 
   setDownloadSavedListener(
@@ -232,109 +238,51 @@ export class SessionManager {
       }
     });
 
-    // Route downloaded chat files / images / videos to the Network Drive Vault ONLY when
-    // Network Vault is explicitly enabled and saveDownloadsToNetwork is turned on.
-    // In local C:/D: storage mode (default), Chromium handles standard downloads normally.
+    // With the Network Drive on, a download lands in a local queue first and is moved to the drive
+    // once complete. Chromium never writes to the share directly, so a dropped connection cannot
+    // interrupt a download, and the main process never waits on a dead share.
+    // In local mode Chromium handles downloads as usual.
     ses.on('will-download', (_event, item) => {
       const latestAccount = this.store.getAccountById(account.id) || account;
       const settings = this.store.getSettings();
-      if (!settings.networkVaultEnabled || !settings.saveDownloadsToNetwork || !this.vault.getNetworkRoot()) {
-        return;
-      }
+      if (!settings.networkVaultEnabled || !settings.saveDownloadsToNetwork) return;
 
-      const rawName = sanitizeFileName(item.getFilename() || `download-${Date.now()}`);
-      const saveTarget = this.computeSyncDownloadPath(latestAccount, rawName);
-
-      if (!saveTarget) {
-        item.cancel();
-        void this.vault.isReachable(1200).then((access) => {
-          if (!access.reachable || !access.writable) {
-            this.onNetworkError?.('Mất kết nối ổ đĩa Network — không thể lưu tệp tải xuống');
-          } else {
-            this.onDownloadFailed?.({
-              accountId: latestAccount.id,
-              fileName: rawName,
-              reason: 'Thư mục Vault trên ổ đĩa Network chưa sẵn sàng'
-            });
-          }
-        });
-        return;
-      }
-
+      const fileName = sanitizeFileName(item.getFilename() || `download-${Date.now()}`);
+      let queuedPath: string;
       try {
-        fsSync.mkdirSync(path.dirname(saveTarget.fullPath), { recursive: true });
-        const uniquePath = deduplicateFilePathSync(saveTarget.fullPath);
-        item.setSavePath(uniquePath);
-
-        item.once('done', (_e, state) => {
-          if (state === 'completed') {
-            this.onDownloadSaved?.({
-              accountId: latestAccount.id,
-              fileName: path.basename(uniquePath),
-              savePath: uniquePath,
-              isNetwork: saveTarget.isNetwork
-            });
-          } else if (state === 'interrupted') {
-            void this.vault.isReachable(1200).then((access) => {
-              if (!access.reachable || !access.writable) {
-                this.onNetworkError?.('Gián đoạn lưu tệp trên ổ đĩa Network');
-              } else {
-                this.onDownloadFailed?.({
-                  accountId: latestAccount.id,
-                  fileName: path.basename(uniquePath),
-                  reason: `Tải xuống "${path.basename(uniquePath)}" bị gián đoạn từ máy chủ`
-                });
-              }
-            });
-          }
-        });
+        const queueDir = this.vault.getDownloadQueueDir(latestAccount);
+        fsSync.mkdirSync(queueDir, { recursive: true });
+        queuedPath = deduplicateFilePathSync(path.join(queueDir, fileName));
+        item.setSavePath(queuedPath);
       } catch {
-        item.cancel();
-        void this.vault.isReachable(1200).then((access) => {
-          if (!access.reachable || !access.writable) {
-            this.onNetworkError?.('Không thể ghi tệp vào ổ đĩa Network — vui lòng kết nối lại');
-          } else {
-            this.onDownloadFailed?.({
-              accountId: latestAccount.id,
-              fileName: rawName,
-              reason: `Không thể ghi tệp "${rawName}" vào ổ đĩa Network`
-            });
-          }
-        });
+        // The data folder is not writable: let Chromium ask where to save instead of losing the file.
+        return;
       }
+
+      item.once('done', (_e, state) => {
+        if (state === 'completed') {
+          void this.deliverQueuedDownload(latestAccount.id, queuedPath);
+        } else if (state === 'interrupted') {
+          this.onDownloadFailed?.({
+            accountId: latestAccount.id,
+            fileName,
+            reason: `Tải xuống "${fileName}" bị gián đoạn từ máy chủ`
+          });
+        }
+      });
     });
   }
 
-  private computeSyncDownloadPath(
-    account: SocialAccount,
-    fileName: string
-  ): { fullPath: string; isNetwork: boolean } | null {
-    const now = new Date();
-    const ym = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-    const slug = account.name
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/đ/gi, 'd')
-      .replace(/[^a-zA-Z0-9_-]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .toLowerCase();
-    const folderSlug = slug ? `${slug}_${account.id.slice(-6)}` : account.id;
-
-    const netRoot = this.vault.getNetworkRoot();
-    if (netRoot) {
-      try {
-        if (fsSync.existsSync(netRoot)) {
-          return {
-            fullPath: path.join(netRoot, 'media', account.platform, folderSlug, ym, fileName),
-            isNetwork: true
-          };
-        }
-      } catch {
-        return null;
-      }
+  private async deliverQueuedDownload(accountId: string, queuedPath: string): Promise<void> {
+    const fileName = path.basename(queuedPath);
+    try {
+      if (!this.isNetworkUp()) throw new Error('offline');
+      const savePath = await this.vault.moveQueuedDownloadToNetwork(queuedPath);
+      this.onDownloadSaved?.({ accountId, fileName, savePath, isNetwork: true });
+    } catch {
+      this.onDownloadSaved?.({ accountId, fileName, savePath: queuedPath, isNetwork: false });
+      this.onNetworkError?.();
     }
-
-    return null;
   }
 
   async applyProxy(accountId: string, proxy: AccountProxyConfig): Promise<void> {

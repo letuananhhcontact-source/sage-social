@@ -4,12 +4,15 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { BrowserWindow, screen } from 'electron';
+import { PLATFORM_SURFACES } from '@shared/surfaces';
 import type {
   AccountRuntimeStatus,
+  ResolvedTheme,
   SocialAccount,
   ViewportBounds,
   ZaloInstallInfo
 } from '@shared/types';
+import { readZaloTheme } from './zaloTheme';
 import { parseUnreadCountFromTitle } from '@shared/unreadParser';
 import { AppStore } from './appStore';
 import { NetworkVaultService, slugifyAccountName } from './networkVault';
@@ -26,6 +29,7 @@ import {
   isWindowAlive,
   isWindowMaximized,
   isWindowVisible,
+  placeInStage,
   listWin32ProcessesByName,
   positionEmbeddedChild,
   readNativeWindowHandle,
@@ -51,6 +55,8 @@ interface NativeZaloInstance {
   lastSyncStalled: boolean;
   /** Signature of the last uncorrectable drift (e.g. Zalo min-size > stage) so it isn't retried every tick */
   lastDriftSignature: string;
+  /** Set while the window refuses the stage size (Zalo's login window); it is centred instead. */
+  fixedSize: { width: number; height: number } | null;
   syncCheckInFlight: boolean;
   zlogScanCache: ZlogScanCache | null;
 }
@@ -428,9 +434,19 @@ export class NativeZaloManager {
       return inflight;
     }
 
-    const task = this.launchInternal(account, Boolean(options?.skipHydrate)).finally(() => {
-      this.launchingPromises.delete(account.id);
-    });
+    const task = this.launchInternal(account, Boolean(options?.skipHydrate))
+      .catch((err: unknown) => {
+        // Shown in the stage with a retry button instead of an endless spinner.
+        this.onStatusPatch(account.id, {
+          isNativeApp: true,
+          loading: false,
+          mounted: false,
+          nativeError: err instanceof Error ? err.message : String(err)
+        });
+      })
+      .finally(() => {
+        this.launchingPromises.delete(account.id);
+      });
     this.launchingPromises.set(account.id, task);
     return task;
   }
@@ -563,6 +579,7 @@ export class NativeZaloManager {
       adopting: true,
       lastSyncStalled: false,
       lastDriftSignature: '',
+      fixedSize: null,
       syncCheckInFlight: false,
       zlogScanCache: null
     };
@@ -610,6 +627,7 @@ export class NativeZaloManager {
         title: instance.lastTitle,
         unreadCount: parseUnreadCountFromTitle('zalo', instance.lastTitle)
       });
+      void this.refreshSurface(account.id, profileHome);
 
       return true;
     } finally {
@@ -702,6 +720,7 @@ export class NativeZaloManager {
     inst.lastEmbeddedBoundsKey = '';
     inst.lastRegionKey = '';
     inst.lastDriftSignature = '';
+    inst.fixedSize = null;
 
     if (
       !this.networkBlocked &&
@@ -927,6 +946,13 @@ export class NativeZaloManager {
     return ids;
   }
 
+  /** Where this account's Zalo keeps its data now: this PC, or the Network Drive when run from it. */
+  getProfileHome(accountId: string): string {
+    return (
+      this.instances.get(accountId)?.profileHome ?? this.vault.getLocalNativeZaloHome(accountId)
+    );
+  }
+
   getRunningAccountIds(): string[] {
     return Array.from(this.instances.keys());
   }
@@ -1022,15 +1048,20 @@ export class NativeZaloManager {
 
     const regionKey = `${Math.round(this.currentStageBounds.width)},${Math.round(this.currentStageBounds.height)}`;
     const needSize = force || forceRelayout || wasMaximized || inst.lastRegionKey !== regionKey;
+    if (inst.lastRegionKey !== regionKey) inst.fixedSize = null;
     inst.lastRegionKey = regionKey;
 
+    const target = placeInStage(
+      { x: clientX, y: clientY, width: clientW, height: clientH },
+      inst.fixedSize
+    );
     positionEmbeddedChild(
       inst.hwnd,
       parentHwnd,
-      clientX,
-      clientY,
-      clientW,
-      clientH,
+      target.x,
+      target.y,
+      target.width,
+      target.height,
       scale,
       true,
       activate,
@@ -1082,6 +1113,19 @@ export class NativeZaloManager {
     screen.on('display-metrics-changed', this.displayMetricsListener);
   }
 
+  private readonly surfaceThemes = new Map<string, ResolvedTheme>();
+
+  /** Tells the window frame whether this Zalo is light or dark, so the two can match. */
+  private async refreshSurface(accountId: string, profileHome: string): Promise<void> {
+    const theme = await readZaloTheme(profileHome);
+    if (this.surfaceThemes.get(accountId) === theme) return;
+    this.surfaceThemes.set(accountId, theme);
+    this.onStatusPatch(accountId, {
+      surfaceTheme: theme,
+      surfaceColor: PLATFORM_SURFACES.zalo[theme]
+    });
+  }
+
   /**
    * Monitors every managed Native Zalo PC instance:
    * - Detects HWND replacement (e.g. Login window -> Chat window) or PID relaunch & re-embeds cleanly
@@ -1098,6 +1142,8 @@ export class NativeZaloManager {
       try {
         for (const [accountId, inst] of this.instances.entries()) {
           if (inst.adopting || inst.waking) continue;
+
+          if (checkSyncStallThisTick) void this.refreshSurface(accountId, inst.profileHome);
 
           if (checkSyncStallThisTick && !inst.syncCheckInFlight) {
             const renderZlog = path.join(
@@ -1145,6 +1191,8 @@ export class NativeZaloManager {
           const title = getWindowTitle(inst.hwnd);
           if (title && title !== inst.lastTitle) {
             inst.lastTitle = title;
+            // The title changes at login, when the window may start to accept the stage size.
+            inst.fixedSize = null;
             this.onStatusPatch(accountId, {
               title,
               unreadCount: parseUnreadCountFromTitle('zalo', title)
@@ -1209,12 +1257,26 @@ export class NativeZaloManager {
             if (pRect && visRect) {
               const disp = screen.getDisplayMatching(this.mainWindow.getContentBounds());
               const scale = disp.scaleFactor || 1;
-              const expLeft = pRect.left + Math.round(this.currentStageBounds.x * scale);
-              const expTop = pRect.top + Math.round(this.currentStageBounds.y * scale);
-              const expW = Math.round(this.currentStageBounds.width * scale);
-              const expH = Math.round(this.currentStageBounds.height * scale);
               const actualW = visRect.right - visRect.left;
               const actualH = visRect.bottom - visRect.top;
+              if (
+                inst.fixedSize &&
+                (Math.abs(inst.fixedSize.width - actualW) > 2 ||
+                  Math.abs(inst.fixedSize.height - actualH) > 2)
+              ) {
+                inst.fixedSize = null;
+              }
+              const stage = {
+                x: Math.round(this.currentStageBounds.x * scale),
+                y: Math.round(this.currentStageBounds.y * scale),
+                width: Math.round(this.currentStageBounds.width * scale),
+                height: Math.round(this.currentStageBounds.height * scale)
+              };
+              const expected = placeInStage(stage, inst.fixedSize);
+              const expLeft = pRect.left + expected.x;
+              const expTop = pRect.top + expected.y;
+              const expW = expected.width;
+              const expH = expected.height;
               const drifted =
                 Math.abs(visRect.left - expLeft) > 4 ||
                 Math.abs(visRect.top - expTop) > 4 ||
@@ -1227,6 +1289,15 @@ export class NativeZaloManager {
                   // during normal idle/scrolling!) and never loop on an uncorrectable min-size clamp.
                   this.syncActiveEmbeddedPosition(false, true, false);
                   inst.lastDriftSignature = sig;
+                } else if (
+                  !inst.fixedSize &&
+                  actualW <= stage.width + 6 &&
+                  actualH <= stage.height + 6 &&
+                  (actualW < stage.width - 24 || actualH < stage.height - 24)
+                ) {
+                  // Asked for the stage size, unchanged a tick later: this window has its own size.
+                  inst.fixedSize = { width: actualW, height: actualH };
+                  this.syncActiveEmbeddedPosition(false, true, false);
                 }
               } else if (inst.lastDriftSignature) {
                 inst.lastDriftSignature = '';
