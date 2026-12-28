@@ -125,21 +125,46 @@ describe('AppStore', () => {
     await write(2);
     const store = new AppStore(tmpDir, '134.0.6998.179');
     await store.load();
-    expect((await store.moveWhatsAppToApp(true))?.id).toBe('a');
+    expect((await store.upgradeAccounts(true))?.id).toBe('a');
     expect(variants(store)).toEqual(['wa-app', 'wa-web']);
 
     // Going back to the website afterwards is the user's choice, and stays.
     await store.updateAccount({ id: 'a', variantId: 'wa-web' });
     const reopened = new AppStore(tmpDir, '134.0.6998.179');
     await reopened.load();
-    expect(await reopened.moveWhatsAppToApp(true)).toBeNull();
+    expect(await reopened.upgradeAccounts(true)).toBeNull();
     expect(variants(reopened)).toEqual(['wa-web', 'wa-web']);
 
     await write(2);
     const withoutApp = new AppStore(tmpDir, '134.0.6998.179');
     await withoutApp.load();
-    expect(await withoutApp.moveWhatsAppToApp(false)).toBeNull();
+    expect(await withoutApp.upgradeAccounts(false)).toBeNull();
     expect(variants(withoutApp)).toEqual(['wa-web', 'wa-web']);
+  });
+
+  it('lets every account run in the background once, so that all of them can notify', async () => {
+    const accounts = [
+      { id: 'x', platform: 'x', name: 'X', variantId: 'x-home', keepAlive: false },
+      { id: 'w', platform: 'whatsapp', name: 'W', variantId: 'wa-web', keepAlive: true }
+    ];
+    await fs.writeFile(
+      path.join(tmpDir, CONFIG_FILE_NAME),
+      JSON.stringify({ schemaVersion: 3, accounts })
+    );
+    const running = (store: AppStore): boolean[] => store.getAccounts().map((a) => a.keepAlive);
+
+    const store = new AppStore(tmpDir, '134.0.6998.179');
+    await store.load();
+    // This one already chose between the website and the app.
+    expect(await store.upgradeAccounts(true)).toBeNull();
+    expect(running(store)).toEqual([true, true]);
+    expect(store.getAccountById('w')?.variantId).toBe('wa-web');
+
+    await store.updateAccount({ id: 'x', keepAlive: false });
+    const reopened = new AppStore(tmpDir, '134.0.6998.179');
+    await reopened.load();
+    await reopened.upgradeAccounts(true);
+    expect(running(reopened)).toEqual([false, true]);
   });
 
   it('refuses a second account in an app that keeps only one, changing nothing', async () => {

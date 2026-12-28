@@ -93,6 +93,11 @@ export interface SageApi {
   clearAvatar: (accountId: string) => Promise<void>;
   /** Opens Chrome or Edge to sign this account in; progress comes with `onBrowserSignIn`. */
   startBrowserSignIn: (accountId: string) => Promise<void>;
+  /** Shows one sample notification for each account. Returns how many. */
+  testNotifications: () => Promise<number>;
+  /** Windows keeps notifications off the screen right now. */
+  isDoNotDisturb: () => Promise<boolean>;
+  openNotificationSettings: () => Promise<void>;
   finishBrowserSignIn: () => Promise<void>;
   cancelBrowserSignIn: () => Promise<void>;
   closeExternalStandaloneZalo: () => Promise<number>;
@@ -174,6 +179,9 @@ const sageApi: SageApi = {
   chooseAvatar: (accountId) => ipcRenderer.invoke('sage:choose-avatar', accountId),
   clearAvatar: (accountId) => ipcRenderer.invoke('sage:clear-avatar', accountId),
   startBrowserSignIn: (accountId) => ipcRenderer.invoke('sage:browser-sign-in', accountId),
+  testNotifications: () => ipcRenderer.invoke('sage:test-notifications'),
+  isDoNotDisturb: () => ipcRenderer.invoke('sage:do-not-disturb'),
+  openNotificationSettings: () => ipcRenderer.invoke('sage:open-notification-settings'),
   finishBrowserSignIn: () => ipcRenderer.invoke('sage:browser-sign-in-finish'),
   cancelBrowserSignIn: () => ipcRenderer.invoke('sage:browser-sign-in-cancel'),
   closeExternalStandaloneZalo: () =>

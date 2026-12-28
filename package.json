@@ -1,6 +1,6 @@
 {
   "name": "sage-social",
-  "version": "1.2.1",
+  "version": "1.3.6",
   "description": "Multi-account Liquid Glass desktop workspace for Zalo, Facebook, Instagram, LinkedIn, Telegram, WhatsApp, LINE, X, TikTok, Threads, Discord and any website, with isolated sessions, flexible C:/D: storage selection, and optional Network Drive Vault.",
   "main": "./out/main/index.js",
   "author": "Sage Social",

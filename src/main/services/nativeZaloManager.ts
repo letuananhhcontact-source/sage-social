@@ -14,6 +14,8 @@ import type {
 } from '@shared/types';
 import { readZaloTheme } from './zaloTheme';
 import { parseUnreadCountFromTitle } from '@shared/unreadParser';
+import type { RunningZalo } from './appAlerts';
+import { getAppHost } from './appHost';
 import { AppStore } from './appStore';
 import { NetworkVaultService, slugifyAccountName } from './networkVault';
 import {
@@ -180,6 +182,19 @@ export class NativeZaloManager {
 
     this.cachedInstall = { found: false, executablePath: '', versionLabel: '' };
     return this.cachedInstall;
+  }
+
+  /** Every Zalo that has its window by now. */
+  getRunning(): RunningZalo[] {
+    return [...this.instances.values()].flatMap(({ accountId, pid, hwnd, profileHome }) =>
+      hwnd ? [{ accountId, pid, hwnd, profileHome }] : []
+    );
+  }
+
+  /** The user is working in this account's window. */
+  isInFront(accountId: string): boolean {
+    const hwnd = this.instances.get(accountId)?.hwnd;
+    return Boolean(hwnd && getAppHost()?.isForegroundWindow(hwnd));
   }
 
   isManagedNativeAccount(account: SocialAccount | undefined): boolean {

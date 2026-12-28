@@ -3,6 +3,7 @@ import { screen, type BrowserWindow } from 'electron';
 import { accountKind } from '@shared/platforms';
 import type { AccountRuntimeStatus, SocialAccount, ViewportBounds } from '@shared/types';
 import { parseUnreadCountFromTitle } from '@shared/unreadParser';
+import type { RunningApp } from './appAlerts';
 import type { AppStore } from './appStore';
 import { getAppHost, type AppWindow } from './appHost';
 import {
@@ -38,11 +39,13 @@ const CLOSED_AFTER_MS = 2_000;
 /** Apps that update themselves end and start again. */
 const FORGOTTEN_AFTER_MS = 30_000;
 const QUIT_TIMEOUT_MS = 5_000;
+const QUIET_START_MS = 15_000;
 
 interface Hosted {
   accountId: string;
   app: DesktopApp;
   home: string;
+  pid: number;
   hwnd: number;
   title: string;
   /** In a window of its own, where the app decides about it. */
@@ -79,6 +82,8 @@ export class DesktopAppManager {
   private readonly options: DesktopAppManagerOptions;
   private readonly hosted = new Map<string, Hosted>();
   private readonly opening = new Map<string, Promise<void>>();
+  /** Until when an app may not put itself in front. */
+  private readonly startingQuietly = new Map<string, number>();
   private activeId: string | null = null;
   private stage: ViewportBounds = { x: 88, y: 68, width: 1100, height: 740 };
   private overlayVisible = false;
@@ -139,6 +144,28 @@ export class DesktopAppManager {
     if (!entry || this.activeId !== next.id) return;
     if (entry.detached) focusNativeWindow(entry.hwnd);
     else this.placeAndSettle(entry, true);
+  }
+
+  /** Opens the app without showing it, so that it can notify. */
+  async openInBackground(account: SocialAccount): Promise<void> {
+    if (this.blocked || accountKind(account) !== 'desktop-app') return;
+    if (this.hosted.has(account.id) || this.activeId === account.id) return;
+    // Its window comes to the front once more while it starts, which is not the user's wish.
+    this.startingQuietly.set(account.id, Date.now() + QUIET_START_MS);
+    await this.ensureOpen(account);
+  }
+
+  /** The accounts opened with one of the apps, and their windows. */
+  getRunning(variantId: string): RunningApp[] {
+    return [...this.hosted.values()].flatMap(({ accountId, app, pid, hwnd }) =>
+      app.variantId === variantId && pid ? [{ accountId, pid, hwnd }] : []
+    );
+  }
+
+  /** The user is working in this account's window. */
+  isInFront(accountId: string): boolean {
+    const hwnd = this.hosted.get(accountId)?.hwnd;
+    return Boolean(hwnd && getAppHost()?.isForegroundWindow(hwnd));
   }
 
   /** Opens the app again, or for the first time if it could not be opened before. */
@@ -328,6 +355,7 @@ export class DesktopAppManager {
       accountId: account.id,
       app,
       home,
+      pid: 0,
       hwnd: 0,
       title: '',
       detached: false,
@@ -346,6 +374,7 @@ export class DesktopAppManager {
 
   /** Uses this window from now on: the first one, or the one that replaced it after signing in. */
   private adopt(entry: Hosted, window: AppWindow): void {
+    entry.pid = window.pid;
     entry.hwnd = window.hwnd;
     entry.hidden = false;
     this.markPresent(entry);
@@ -551,7 +580,8 @@ export class DesktopAppManager {
       getAppHost()?.isForegroundWindow(entry.hwnd)
     ) {
       entry.hidden = false;
-      if (!this.blocked && !this.overlayVisible) {
+      const quiet = Date.now() < (this.startingQuietly.get(entry.accountId) ?? 0);
+      if (!this.blocked && !this.overlayVisible && !quiet) {
         this.options.onWantsAttention(entry.accountId);
         return;
       }

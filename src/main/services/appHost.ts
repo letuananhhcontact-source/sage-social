@@ -14,6 +14,23 @@ export interface AppWindow {
   style: number;
 }
 
+export interface AppToast {
+  id: number;
+  appId: string;
+  createdAt: number;
+  /** The texts it shows, usually the sender and the message. */
+  lines: string[];
+  /** Where its picture is, usually the sender's, as the app wrote it; may be empty. */
+  picture: string;
+}
+
+export interface WindowImage {
+  width: number;
+  height: number;
+  /** Blue, green, red, alpha. */
+  pixels: Buffer;
+}
+
 interface AppHostAddon {
   /** Every top-level window of these processes, front to back. */
   listAppWindows(pids: number[]): AppWindow[];
@@ -22,6 +39,18 @@ interface AppHostAddon {
   /** Hides a window and gives it back to its app, before the window that owns it closes. */
   releaseAppWindow(hwnd: number): boolean;
   isForegroundWindow(hwnd: number): boolean;
+  /** What a window shows, even where another one covers it. */
+  captureWindow(hwnd: number): WindowImage | null;
+  /** Follows what apps notify about, by the start of their id. False if Windows does not allow it. */
+  startToastWatch(appIds: string[]): boolean;
+  /** What these apps showed since the last call. */
+  takeToasts(): AppToast[];
+  /** Takes a notification off the screen and out of the notification centre. */
+  dismissToast(id: number): void;
+  /** Windows keeps ordinary notifications off the screen; they only go to the notification centre. */
+  isDoNotDisturb(): boolean;
+  /** A presentation or a full-screen game is running, which nothing should cover. */
+  isPresenting(): boolean;
 }
 
 let cached: AppHostAddon | null | undefined;

@@ -33,6 +33,8 @@ import {
 import { NetworkVaultService } from './services/networkVault';
 import { SessionManager } from './services/sessionManager';
 import type { StorageModeSwitcher } from './services/storageMode';
+import type { AccountNotifier } from './services/accountNotifier';
+import { getAppHost } from './services/appHost';
 import { ViewManager } from './services/viewManager';
 
 export interface IpcContext {
@@ -45,7 +47,9 @@ export interface IpcContext {
   desktopApps: DesktopAppManager;
   avatarService: AvatarService;
   browserSignIn: BrowserSignIn;
+  notifier: AccountNotifier;
   activateSelectedAccount: (accountId: string | null) => Promise<void>;
+  runBackgroundAccounts: () => Promise<void>;
   getVaultStatus: () => VaultStatusSummary;
   getNetworkGate: () => NetworkGateState;
   getStorageSetup: () => StorageSetupState;
@@ -198,6 +202,7 @@ export function registerIpcHandlers(ctx: IpcContext): void {
         await vault.writeVaultManifest(store.getAccounts()).catch(() => {});
       }
       await ctx.activateSelectedAccount(account.id);
+      void ctx.runBackgroundAccounts();
       return account;
     }
   );
@@ -245,6 +250,7 @@ export function registerIpcHandlers(ctx: IpcContext): void {
       } else if (prevUrl !== updated.customUrl) {
         await viewManager.navigateAccountToVariant(updated);
       }
+      if (updated.keepAlive) void ctx.runBackgroundAccounts();
 
       if (store.getSettings().networkVaultEnabled) {
         await vault.writeVaultManifest(store.getAccounts()).catch(() => {});
@@ -277,6 +283,20 @@ export function registerIpcHandlers(ctx: IpcContext): void {
       return deleted;
     }
   );
+
+  ipcMain.handle('sage:do-not-disturb', () => Boolean(getAppHost()?.isDoNotDisturb?.()));
+  ipcMain.handle('sage:open-notification-settings', () =>
+    shell.openExternal('ms-settings:notifications')
+  );
+  ipcMain.handle('sage:test-notifications', async (): Promise<number> => {
+    const accounts = [...store.getAccounts()];
+    for (const account of accounts) {
+      await ctx.notifier.sample(account.id);
+      // Windows leaves some out when they all come at once.
+      await new Promise((resolve) => setTimeout(resolve, 700));
+    }
+    return accounts.length;
+  });
 
   // Active WebView Controls
   ipcMain.handle('sage:reload-active', (_e, ignoreCache: boolean) => {

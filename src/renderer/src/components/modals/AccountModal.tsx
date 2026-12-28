@@ -315,11 +315,21 @@ export const AccountModal: React.FC<AccountModalProps> = ({
           </Group>
         )}
 
+        <Group>
+          <Row
+            title="Chạy nền và nhận thông báo"
+            detail="Báo tin nhắn, cuộc gọi mới cả khi bạn chưa mở tài khoản này."
+          >
+            <Switch
+              label="Chạy nền và nhận thông báo"
+              checked={keepAlive}
+              onChange={setKeepAlive}
+            />
+          </Row>
+        </Group>
+
         {!app && (
           <Group>
-            <Row title="Luôn chạy nền" detail="Nhận tin ngay cả khi đang xem tài khoản khác.">
-              <Switch label="Luôn chạy nền" checked={keepAlive} onChange={setKeepAlive} />
-            </Row>
             <Row title="Dùng proxy riêng">
               <Switch label="Dùng proxy riêng" checked={proxyEnabled} onChange={setProxyEnabled} />
             </Row>

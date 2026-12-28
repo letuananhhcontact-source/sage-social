@@ -171,7 +171,7 @@ export const PLATFORMS: Record<PlatformId, PlatformDefinition> = {
     accentRgb: '10, 102, 194',
     secondaryRgb: '56, 152, 236',
     glowGradient: 'linear-gradient(135deg, #0A66C2 0%, #3898EC 100%)',
-    keepAliveDefault: false,
+    keepAliveDefault: true,
     chatVaultPriority: false,
     allowedPopupHostSuffixes: [
       'linkedin.com',
@@ -300,7 +300,7 @@ export const PLATFORMS: Record<PlatformId, PlatformDefinition> = {
     accentRgb: '83, 100, 113',
     secondaryRgb: '29, 155, 240',
     glowGradient: 'linear-gradient(135deg, #0F1419 0%, #536471 100%)',
-    keepAliveDefault: false,
+    keepAliveDefault: true,
     chatVaultPriority: false,
     allowedPopupHostSuffixes: ['x.com', 'twitter.com']
   },
@@ -333,7 +333,7 @@ export const PLATFORMS: Record<PlatformId, PlatformDefinition> = {
     accentRgb: '254, 44, 85',
     secondaryRgb: '37, 244, 238',
     glowGradient: 'linear-gradient(135deg, #25F4EE 0%, #FE2C55 100%)',
-    keepAliveDefault: false,
+    keepAliveDefault: true,
     chatVaultPriority: false,
     allowedPopupHostSuffixes: ['tiktok.com']
   },
@@ -354,7 +354,7 @@ export const PLATFORMS: Record<PlatformId, PlatformDefinition> = {
     accentRgb: '100, 100, 104',
     secondaryRgb: '160, 160, 164',
     glowGradient: 'linear-gradient(135deg, #101010 0%, #646468 100%)',
-    keepAliveDefault: false,
+    keepAliveDefault: true,
     chatVaultPriority: false,
     allowedPopupHostSuffixes: [
       'threads.com',
@@ -402,7 +402,7 @@ export const PLATFORMS: Record<PlatformId, PlatformDefinition> = {
     accentRgb: '100, 116, 139',
     secondaryRgb: '148, 163, 184',
     glowGradient: 'linear-gradient(135deg, #64748B 0%, #94A3B8 100%)',
-    keepAliveDefault: false,
+    keepAliveDefault: true,
     chatVaultPriority: false,
     // The account's own site is added when a popup is checked.
     allowedPopupHostSuffixes: []

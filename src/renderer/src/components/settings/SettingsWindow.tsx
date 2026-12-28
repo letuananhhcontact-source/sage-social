@@ -19,6 +19,9 @@ interface SettingsWindowProps extends StoragePageProps, BackupsPageProps {
   onClose: () => void;
   onBrowseZaloExe: () => Promise<void>;
   onRedetectZaloExe: () => Promise<void>;
+  /** Windows keeps notifications off the screen. */
+  doNotDisturb: boolean;
+  onTestNotifications: () => void;
   onOpenDevTools: () => void;
 }
 
@@ -168,6 +171,46 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = (props) => {
                     checked={settings.openExternalLinksInBrowser}
                     onChange={(value) => onUpdateSettings({ openExternalLinksInBrowser: value })}
                   />
+                </Row>
+              </Group>
+              <Group title="Thông báo">
+                <Row
+                  title="Thử thông báo"
+                  detail="Mỗi tài khoản hiện một thông báo mẫu, có tên và ảnh đại diện của tài khoản đó."
+                >
+                  <button
+                    type="button"
+                    className="btn btn-small"
+                    onClick={props.onTestNotifications}
+                  >
+                    Thử
+                  </button>
+                </Row>
+                <Row
+                  title="Hiện cả khi Không làm phiền"
+                  detail={
+                    props.doNotDisturb
+                      ? 'Windows đang bật Không làm phiền. Bật mục này để tin nhắn mới vẫn hiện ở góc màn hình.'
+                      : 'Khi Windows bật Không làm phiền, tin nhắn mới vẫn hiện ở góc màn hình.'
+                  }
+                >
+                  <Switch
+                    label="Hiện cả khi Không làm phiền"
+                    checked={settings.alertsInDoNotDisturb}
+                    onChange={(value) => onUpdateSettings({ alertsInDoNotDisturb: value })}
+                  />
+                </Row>
+                <Row
+                  title="Cho phép trong Windows"
+                  detail="Nếu không thấy thông báo, kiểm tra Sage Social đã được bật trong danh sách."
+                >
+                  <button
+                    type="button"
+                    className="btn btn-small"
+                    onClick={() => void window.sageApi.openNotificationSettings()}
+                  >
+                    Mở cài đặt
+                  </button>
                 </Row>
               </Group>
               <Group title="Zalo PC">

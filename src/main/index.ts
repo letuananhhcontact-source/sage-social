@@ -23,6 +23,11 @@ import type {
   VaultStatusSummary
 } from '@shared/types';
 import { registerIpcHandlers } from './ipc';
+import { AccountNotifier } from './services/accountNotifier';
+import { AlertPopups } from './services/alertPopups';
+import { drawAccountPicture, platformMark } from './services/accountPicture';
+import { AppAlerts } from './services/appAlerts';
+import { getAppHost } from './services/appHost';
 import { AppStore } from './services/appStore';
 import { AvatarService } from './services/avatarService';
 import { BrowserSignIn } from './services/browserSignIn';
@@ -52,6 +57,7 @@ import {
 import { freeBytesAt } from './services/dataTransfer';
 import { StorageModeSwitcher } from './services/storageMode';
 import { resolveAccountPreloadPath, ViewManager } from './services/viewManager';
+import { WebAlerts } from './services/webAlerts';
 
 // Read lightweight storage bootstrap pointer BEFORE app.whenReady() so Electron's own
 // userData / sessionData live on the user's chosen drive (Drive C:, Drive D:, or custom)
@@ -148,6 +154,9 @@ let nativeZaloManager: NativeZaloManager;
 let desktopApps: DesktopAppManager;
 let browserSignIn: BrowserSignIn;
 let avatarService: AvatarService;
+let notifier: AccountNotifier;
+let appAlerts: AppAlerts;
+let webAlerts: WebAlerts;
 
 let cachedLocalDrives: LocalDriveOption[] = [];
 let cachedDrives: NetworkDriveOption[] = [];
@@ -465,7 +474,7 @@ async function enterOrResumeWorkspace(
     if (activeId) {
       await activateSelectedAccount(activeId);
     }
-    viewManager.warmKeepAliveAccounts().catch(() => {});
+    void runBackgroundAccounts();
   } else {
     if (activeId) {
       await activateSelectedAccount(activeId);
@@ -982,6 +991,68 @@ async function activateSelectedAccount(accountId: string | null): Promise<void> 
   if (kind === 'zalo-pc') await nativeZaloManager.activateAccount(account);
   else if (kind === 'desktop-app') await desktopApps.activateAccount(account);
   else await viewManager.activateAccount(accountId);
+  if (account && mainWindow?.isVisible() && !mainWindow.isMinimized()) notifier.clear(account.id);
+}
+
+/** The user is looking at this account right now. */
+function isAccountInFront(accountId: string): boolean {
+  if (nativeZaloManager.isInFront(accountId) || desktopApps.isInFront(accountId)) return true;
+  return (
+    store.getActiveAccountId() === accountId &&
+    Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused())
+  );
+}
+
+function showAccount(accountId: string): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  sendToRenderer('sage:event-select-account', accountId);
+}
+
+function canRunAccounts(): boolean {
+  return (
+    !isQuitting &&
+    !transferActive &&
+    !storageSetup.required &&
+    (!isNetworkVaultActive() || networkGate.mode === 'connected')
+  );
+}
+
+let backgroundStart: Promise<void> | null = null;
+
+/**
+ * Starts the accounts that are to notify, one after the other. An account only hears about new
+ * messages while its page or app runs.
+ */
+function runBackgroundAccounts(): Promise<void> {
+  for (const { id } of store.getAccounts()) void notifier.preparePicture(id);
+  backgroundStart ??= (async () => {
+    await viewManager.warmKeepAliveAccounts();
+    for (const account of [...store.getAccounts()]) {
+      if (!canRunAccounts()) return;
+      if (!account.keepAlive || !store.getAccountById(account.id)) continue;
+      const kind = accountKind(account);
+      if (kind === 'desktop-app') await desktopApps.openInBackground(account);
+      if (kind !== 'zalo-pc') continue;
+      // Another PC may have this Zalo open. Here it then only starts when the user asks for it.
+      const { acquired, conflict } = await vault.acquireProfileLock(account.id);
+      if (acquired) await nativeZaloManager.ensureLaunched(account);
+      else {
+        viewManager.updateSyncStatus(account.id, {
+          hasConflict: true,
+          conflictOwner: conflict?.machineName,
+          syncState: 'conflict'
+        });
+      }
+    }
+  })()
+    .catch((err: unknown) => console.error('[background] Could not start every account', err))
+    .finally(() => {
+      backgroundStart = null;
+    });
+  return backgroundStart;
 }
 
 async function syncSingleAccount(
@@ -1244,7 +1315,7 @@ async function createMainWindow(): Promise<void> {
     }
   }
 
-  const movedToApp = await store.moveWhatsAppToApp((await detectDesktopApps())['wa-app']);
+  const movedToApp = await store.upgradeAccounts((await detectDesktopApps())['wa-app']);
 
   const settings = store.getSettings();
   nativeTheme.themeSource = settings.theme;
@@ -1370,6 +1441,8 @@ async function createMainWindow(): Promise<void> {
     onStatusChanged: (status) => sendToRenderer('sage:event-account-status', status),
     onFindResult: (result) => sendToRenderer('sage:event-find-result', result),
     onPageLoaded: (accountId) => avatarService.pageLoaded(accountId),
+    onPageOpened: (accountId) => webAlerts.restarted(accountId),
+    onTitle: (accountId, title, unread) => webAlerts.titleChanged(accountId, title, unread),
     onShortcut: (action) => {
       if (action.type === 'toggle-find' && mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.focus();
@@ -1392,14 +1465,64 @@ async function createMainWindow(): Promise<void> {
     mainWindow,
     store,
     getHome: (accountId) => vault.getLocalAppHome(accountId),
-    onStatusPatch: (accountId, patch) => viewManager.updateSyncStatus(accountId, patch),
-    onWantsAttention: (accountId) => {
-      if (!mainWindow || mainWindow.isDestroyed()) return;
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      sendToRenderer('sage:event-select-account', accountId);
+    onStatusPatch: (accountId, patch) => {
+      viewManager.updateSyncStatus(accountId, patch);
+      // Telegram also counts what is muted, so only its own pop-ups tell what is news.
+      const isTelegram = store.getAccountById(accountId)?.variantId === 'tg-app';
+      if (patch.title && !isTelegram) {
+        webAlerts.titleChanged(accountId, patch.title, patch.unreadCount ?? 0);
+      }
+    },
+    onWantsAttention: showAccount
+  });
+
+  const isDoNotDisturb = (): boolean => Boolean(getAppHost()?.isDoNotDisturb?.());
+  const mayUsePopups = (): boolean =>
+    store.getSettings().alertsInDoNotDisturb && !getAppHost()?.isPresenting?.();
+  const popups = new AlertPopups({
+    preloadPath: path.join(__dirname, '../preload/popupPreload.js'),
+    isStill: () => store.getSettings().liquidStretchIntensity === 'off'
+  });
+  mainWindow.on('closed', () => popups.close());
+  notifier = new AccountNotifier({
+    tempDir: path.join(app.getPath('temp'), 'sage-social-notifications'),
+    getAccount: (accountId) => store.getAccountById(accountId),
+    isInFront: isAccountInFront,
+    openAccount: showAccount,
+    drawPicture: async (who) =>
+      mainWindow && !mainWindow.isDestroyed()
+        ? drawAccountPicture(mainWindow.webContents, who)
+        : null,
+    drawMark: async (platform) =>
+      mainWindow && !mainWindow.isDestroyed()
+        ? platformMark(mainWindow.webContents, platform)
+        : null,
+    popups,
+    mayUsePopups,
+    isDoNotDisturb,
+    drawAttention: () => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isFocused()) {
+        mainWindow.flashFrame(true);
+      }
     }
   });
+  webAlerts = new WebAlerts({
+    notifier,
+    getAccount: (accountId) => store.getAccountById(accountId),
+    accountOf: (page) => viewManager.accountOf(page),
+    pageOf: (accountId) => viewManager.getWebContents(accountId),
+    isInFront: isAccountInFront
+  });
+  appAlerts = new AppAlerts({
+    notifier,
+    runningZalos: () => nativeZaloManager.getRunning(),
+    runningTelegrams: () => desktopApps.getRunning('tg-app'),
+    accountsUsing: (variantId) =>
+      store.getAccounts().flatMap((account) => (account.variantId === variantId ? [account.id] : [])),
+    isInFront: isAccountInFront,
+    canShow: () => !isDoNotDisturb() || mayUsePopups()
+  });
+  appAlerts.start();
 
   browserSignIn = new BrowserSignIn({
     tempDir: app.getPath('temp'),
@@ -1424,6 +1547,7 @@ async function createMainWindow(): Promise<void> {
     },
     onChanged: () => {
       sendToRenderer('sage:event-accounts', store.getAccounts());
+      for (const { id } of store.getAccounts()) void notifier.preparePicture(id);
       // Other PCs read the account list, pictures included, from the Network Drive.
       if (isNetworkUsable() && !transferActive) {
         void vault.writeVaultManifest(store.getAccounts()).catch(() => {});
@@ -1451,7 +1575,7 @@ async function createMainWindow(): Promise<void> {
       transferActive = false;
       syncBlockedState();
       await setNetworkVaultEnabled(useNetwork, networkPath);
-      viewManager.warmKeepAliveAccounts().catch(() => {});
+      void runBackgroundAccounts();
     },
     resumePreviousMode: async () => {
       transferActive = false;
@@ -1461,7 +1585,7 @@ async function createMainWindow(): Promise<void> {
         ? await probeVault({ deep: false, timeoutMs: 6_000 })
         : null;
       await enterOrResumeWorkspace(false, { networkDown: access?.reachable === false });
-      viewManager.warmKeepAliveAccounts().catch(() => {});
+      void runBackgroundAccounts();
     },
     onProgress: (progress) => sendToRenderer('sage:event-transfer', progress)
   });
@@ -1478,7 +1602,9 @@ async function createMainWindow(): Promise<void> {
     desktopApps,
     avatarService,
     browserSignIn,
+    notifier,
     activateSelectedAccount,
+    runBackgroundAccounts,
     getVaultStatus: () => vaultStatus,
     getNetworkGate: () => networkGate,
     getStorageSetup: () => storageSetup,
@@ -1509,6 +1635,8 @@ async function createMainWindow(): Promise<void> {
   mainWindow.on('focus', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.flashFrame(false);
+      const activeId = store.getActiveAccountId();
+      if (activeId) notifier.clear(activeId);
     }
   });
   mainWindow.on('closed', () => {
@@ -1648,6 +1776,7 @@ app.on('before-quit', (event) => {
       }
 
       avatarService?.stop();
+      appAlerts?.stop();
 
       // 1. Export portable cookies while Chromium sessions are still active (only if Network Vault is enabled & online)
       const accounts = store?.getAccounts() || [];

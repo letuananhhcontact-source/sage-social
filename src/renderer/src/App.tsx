@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, MotionConfig } from 'motion/react';
-import { CircleCheck, CloudOff, Info, SunMoon, TriangleAlert } from 'lucide-react';
+import { BellOff, CircleCheck, CloudOff, Info, SunMoon, TriangleAlert } from 'lucide-react';
 import { accountKind, PLATFORM_ORDER, PLATFORMS, platformsInUse } from '@shared/platforms';
 import { PLATFORM_SURFACES } from '@shared/surfaces';
 import type {
@@ -40,6 +40,7 @@ import { TransferSheet } from './components/modals/TransferSheet';
 import { SettingsWindow, type SettingsTab } from './components/settings/SettingsWindow';
 import { Sheet } from './components/ui/Sheet';
 import { formatTime } from './lib/format';
+import { useDoNotDisturb } from './lib/useDoNotDisturb';
 
 type ActiveModal =
   | null
@@ -94,6 +95,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   reduceTransparency: false,
   sidebarCollapsed: false,
   openExternalLinksInBrowser: true,
+  alertsInDoNotDisturb: true,
   zaloExecutablePath: '',
   directNetworkZalo: false
 };
@@ -166,6 +168,8 @@ export const App: React.FC = () => {
   );
   const [themeHintDue, setThemeHintDue] = useState(false);
   const [shutdownMessage, setShutdownMessage] = useState<string | null>(null);
+  const doNotDisturb = useDoNotDisturb();
+  const [doNotDisturbHidden, setDoNotDisturbHidden] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const stageRef = useRef<HTMLDivElement>(null);
@@ -618,9 +622,11 @@ export const App: React.FC = () => {
     window.addEventListener('keydown', onKeyDown);
     const unsubShortcut = window.sageApi.onShortcut(handleShortcutAction);
     const unsubSelect = window.sageApi.onSelectAccount((id) => {
-      if (!modal && !screenPicker && !browserSignIn && !workspaceBlocked) {
-        void handleSelectAccount(id);
-      }
+      if (screenPicker || browserSignIn || workspaceBlocked) return;
+      // Settings are saved as they change; a half-filled account form stays open.
+      if (modal && modal.kind !== 'settings') return;
+      setModal(null);
+      void handleSelectAccount(id);
     });
     return () => {
       window.removeEventListener('keydown', onKeyDown);
@@ -735,6 +741,18 @@ export const App: React.FC = () => {
               Ổ Network mất kết nối
               {vaultStatus.link?.since ? ` từ ${formatTime(vaultStatus.link.since)}` : ''}. Bạn vẫn dùng
               bình thường, app sẽ tự đồng bộ khi có mạng lại.
+            </Banner>
+          )}
+          {doNotDisturb && !settings.alertsInDoNotDisturb && !doNotDisturbHidden && (
+            <Banner
+              icon={<BellOff size={16} />}
+              action={{
+                label: 'Mở cài đặt',
+                onClick: () => void window.sageApi.openNotificationSettings()
+              }}
+              onDismiss={() => setDoNotDisturbHidden(true)}
+            >
+              Windows đang bật Không làm phiền nên thông báo tin nhắn mới không hiện ra màn hình.
             </Banner>
           )}
           {showThemeHint && (
@@ -880,6 +898,11 @@ export const App: React.FC = () => {
                 info.found ? 'success' : 'warning',
                 info.found ? `Đã tìm thấy ${info.versionLabel}` : 'Chưa tìm thấy Zalo.exe trên máy'
               );
+            }}
+            doNotDisturb={doNotDisturb}
+            onTestNotifications={async () => {
+              const count = await window.sageApi.testNotifications();
+              if (!count) pushToast('info', 'Chưa có tài khoản nào để thử.');
             }}
             onOpenDevTools={() => {
               setModal(null);

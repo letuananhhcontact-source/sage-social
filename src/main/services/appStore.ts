@@ -42,12 +42,13 @@ const DEFAULT_SETTINGS: AppSettings = {
   reduceTransparency: false,
   sidebarCollapsed: false,
   openExternalLinksInBrowser: true,
+  alertsInDoNotDisturb: true,
   zaloExecutablePath: '',
   directNetworkZalo: false
 };
 
 /** 3: WhatsApp accounts opened by an earlier version moved from the website to the app. */
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 export const CONFIG_FILE_NAME = 'sage-social-config.json';
 /** Written by the app while it was still called Prism Social. Read once, never modified. */
@@ -211,15 +212,19 @@ export class AppStore {
   }
 
   /**
-   * Runs once after the update that brought real apps: the first WhatsApp account, until then a
-   * web page, opens in the installed app. Returns that account.
+   * Runs once after an update. Since notifications came, every account runs in the background.
+   * Since real apps came, the first WhatsApp account, until then a web page, opens in the installed
+   * app; returns that account.
    */
-  async moveWhatsAppToApp(appInstalled: boolean): Promise<SocialAccount | null> {
-    if (this.state.schemaVersion >= SCHEMA_VERSION) return null;
+  async upgradeAccounts(whatsAppInstalled: boolean): Promise<SocialAccount | null> {
+    const from = this.state.schemaVersion;
+    if (from >= SCHEMA_VERSION) return null;
     this.state.schemaVersion = SCHEMA_VERSION;
-    const account = appInstalled
-      ? this.state.accounts.find((a) => a.platform === 'whatsapp' && a.variantId === 'wa-web')
-      : undefined;
+    for (const account of this.state.accounts) account.keepAlive = true;
+    const account =
+      from < 3 && whatsAppInstalled
+        ? this.state.accounts.find((a) => a.platform === 'whatsapp' && a.variantId === 'wa-web')
+        : undefined;
     if (account) account.variantId = 'wa-app';
     await this.persist();
     return account ?? null;

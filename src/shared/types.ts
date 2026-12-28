@@ -321,6 +321,8 @@ export interface AppSettings {
   reduceTransparency: boolean;
   sidebarCollapsed: boolean;
   openExternalLinksInBrowser: boolean;
+  /** Show new messages in the app's own pop-ups while Windows is in Do Not Disturb. */
+  alertsInDoNotDisturb: boolean;
   /** Optional override path to Zalo.exe (auto-detected if empty) */
   zaloExecutablePath: string;
   /** Run real Native Zalo PC directly on the Network Drive (experimental SMB mode) when Network Vault is enabled */

@@ -72,10 +72,11 @@ export class ViewManager {
   private currentBounds: ViewportBounds = { x: 88, y: 68, width: 1100, height: 740 };
   private overlayHidden = false;
   private networkBlocked = true;
-  private isWindowFlashing = false;
   private onStatusChanged: (status: AccountRuntimeStatus) => void;
   private onFindResult: (result: FindResultInfo) => void;
   private onPageLoaded?: (accountId: string) => void;
+  private onPageOpened?: (accountId: string) => void;
+  private onTitle?: (accountId: string, title: string, unread: number) => void;
   private onShortcut?: (action: AppShortcutAction) => void;
   private onGoogleSignIn?: (accountId: string) => void;
 
@@ -88,6 +89,9 @@ export class ViewManager {
     onStatusChanged: (status: AccountRuntimeStatus) => void;
     onFindResult: (result: FindResultInfo) => void;
     onPageLoaded?: (accountId: string) => void;
+    /** The page starts from the beginning: first opened, reloaded or moved to another address. */
+    onPageOpened?: (accountId: string) => void;
+    onTitle?: (accountId: string, title: string, unread: number) => void;
     onShortcut?: (action: AppShortcutAction) => void;
     onGoogleSignIn?: (accountId: string) => void;
   }) {
@@ -99,16 +103,10 @@ export class ViewManager {
     this.onStatusChanged = options.onStatusChanged;
     this.onFindResult = options.onFindResult;
     this.onPageLoaded = options.onPageLoaded;
+    this.onPageOpened = options.onPageOpened;
+    this.onTitle = options.onTitle;
     this.onShortcut = options.onShortcut;
     this.onGoogleSignIn = options.onGoogleSignIn;
-
-    // Clear taskbar highlight cleanly when the user focuses Sage Social
-    this.mainWindow.on('focus', () => {
-      if (this.isWindowFlashing && !this.mainWindow.isDestroyed()) {
-        this.isWindowFlashing = false;
-        this.mainWindow.flashFrame(false);
-      }
-    });
 
     // Keep active WebContentsView (both normal and HTML5 fullscreen) cleanly aligned across
     // resize, maximize/unmaximize, fullscreen, and restore transitions on all platforms.
@@ -464,6 +462,10 @@ export class ViewManager {
 
     const wc = view.webContents;
 
+    wc.on('did-start-navigation', ({ isMainFrame, isSameDocument }) => {
+      if (isMainFrame && !isSameDocument) this.onPageOpened?.(account.id);
+    });
+
     wc.on('did-start-loading', () => {
       status.loading = true;
       this.onStatusChanged({ ...status });
@@ -499,20 +501,10 @@ export class ViewManager {
 
     wc.on('page-title-updated', (_e, title) => {
       const curAcc = this.store.getAccountById(account.id) || account;
-      const prevUnread = status.unreadCount;
       status.title = title || curAcc.name;
       status.unreadCount = parseUnreadCountFromTitle(curAcc.platform, title);
-      if (
-        !this.isWindowFlashing &&
-        status.unreadCount > prevUnread &&
-        !curAcc.muted &&
-        !this.mainWindow.isDestroyed() &&
-        !this.mainWindow.isFocused()
-      ) {
-        this.isWindowFlashing = true;
-        this.mainWindow.flashFrame(true);
-      }
       this.onStatusChanged({ ...status });
+      this.onTitle?.(account.id, title, status.unreadCount);
     });
 
     // Prevent beforeunload dialogs from blocking reloads or clean tab teardown
@@ -833,6 +825,19 @@ export class ViewManager {
   getWebContents(accountId: string): Electron.WebContents | null {
     const view = this.views.get(accountId);
     return view && !view.webContents.isDestroyed() ? view.webContents : null;
+  }
+
+  /** The account a page, or a window it opened, belongs to. */
+  accountOf(page: Electron.WebContents): string | null {
+    for (const [accountId, view] of this.views) {
+      if (view.webContents === page) return accountId;
+    }
+    for (const [accountId, popups] of this.popupWindows) {
+      for (const popup of popups) {
+        if (!popup.isDestroyed() && popup.webContents === page) return accountId;
+      }
+    }
+    return null;
   }
 
   private getActiveView(): WebContentsView | null {
